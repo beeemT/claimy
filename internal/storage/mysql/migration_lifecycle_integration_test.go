@@ -34,6 +34,13 @@ func TestMigrationLifecycle(t *testing.T) {
 	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 8 {
 		t.Fatalf("fixture did not start with the complete claim schema: tables=%d", tables)
 	}
+	// Simulate a stop after the DDL committed but before the version was saved.
+	if _, err = fixture.SQLDB.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = 20261221000000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = provider.Up(ctx); err != nil {
+		t.Fatalf("resume interrupted queue migration: %v", err)
+	}
 	if _, err = provider.Down(ctx); err != nil {
 		t.Fatalf("roll back queue migration: %v", err)
 	}

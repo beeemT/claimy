@@ -106,6 +106,10 @@ func (q *queueScenario) testBatch(t *testing.T) {
 		last = q.queued(t, q.first, queueRequest("batch", name, name, claims.Sandbox))
 	}
 	mustRelease(q.ctx, t, q.repo, q.holder, holder.ID, "batch-release", "batch-release")
+	if got := countRows(t, q.db, `SELECT COUNT(*) FROM claim_queue q JOIN app_groups g ON g.id = q.group_id
+		WHERE g.canonical_name = 'batch' AND q.status = 'granted'`); got != grantBatch {
+		t.Fatalf("release granted %d tickets, want %d", got, grantBatch)
+	}
 	q.stored(t, last, "queued")
 	request := queueRequest("batch", "new", fmt.Sprintf("app-%d", 2*grantBatch), claims.Sandbox)
 	request.WaitTimeout = 0

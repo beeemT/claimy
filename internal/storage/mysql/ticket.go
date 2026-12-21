@@ -74,7 +74,7 @@ func (r *Repository) Ticket(ctx context.Context, actor claims.Actor, req claims.
 		}
 	}
 	if req.Wait == 0 {
-		ticket, _, err := r.readTicket(ctx, req)
+		ticket, _, err := r.readTicket(ctx, req, actor.Email)
 
 		return ticket, err
 	}
@@ -82,7 +82,7 @@ func (r *Repository) Ticket(ctx context.Context, actor claims.Actor, req claims.
 	ch, unsubscribe := r.waiters.subscribe(req.TicketID)
 	defer unsubscribe()
 	for {
-		ticket, left, err := r.readTicket(ctx, req)
+		ticket, left, err := r.readTicket(ctx, req, actor.Email)
 		if err != nil || ticket.Status != queued || !time.Now().Before(until) {
 			return ticket, err
 		}
@@ -90,7 +90,7 @@ func (r *Repository) Ticket(ctx context.Context, actor claims.Actor, req claims.
 		case <-ctx.Done():
 			return claims.QueueTicket{}, ctx.Err()
 		case <-ch:
-			ticket, _, err = r.readTicket(ctx, req)
+			ticket, _, err = r.readTicket(ctx, req, actor.Email)
 
 			return ticket, err
 		case <-time.After(min(left, time.Until(until), 2*time.Second)):
@@ -106,14 +106,17 @@ type ticketSnapshot struct {
 	Response  []byte `db:"response_json"`
 }
 
-func (r *Repository) loadTicket(ctx context.Context, req claims.TicketRequest, row *ticketSnapshot) error {
+const ticketOwner = `q.ticket_id = ? AND q.principal_kind = ? AND q.principal_issuer = ? AND q.principal_id = ?
+	AND q.actor_json->>'$.Email' = ?`
+
+func (r *Repository) loadTicket(ctx context.Context, req claims.TicketRequest, email string, row *ticketSnapshot) error {
 	p := req.Principal
 	err := r.client.Get(ctx, row, `SELECT q.group_id, q.status, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), q.wait_until) AS remaining,
 		(c.id IS NOT NULL AND c.released_at IS NULL AND c.expires_at > UTC_TIMESTAMP(6)) AS active, r.response_json
 		FROM claim_queue q LEFT JOIN claims c ON c.id = q.claim_id
 		LEFT JOIN request_results r ON q.status = 'acquired' AND r.principal_kind = q.principal_kind
 			AND r.principal_issuer = q.principal_issuer AND r.principal_id = q.principal_id AND r.request_id = q.request_id
-		WHERE q.ticket_id = ? AND q.principal_kind = ? AND q.principal_issuer = ? AND q.principal_id = ?`, req.TicketID, p.Kind, p.Issuer, p.ID)
+		WHERE `+ticketOwner, req.TicketID, p.Kind, p.Issuer, p.ID, email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return claims.NewError(claims.NotFound, "ticket not found")
 	}
@@ -124,9 +127,9 @@ func (r *Repository) loadTicket(ctx context.Context, req claims.TicketRequest, r
 	return nil
 }
 
-func (r *Repository) readTicket(ctx context.Context, req claims.TicketRequest) (claims.QueueTicket, time.Duration, error) {
+func (r *Repository) readTicket(ctx context.Context, req claims.TicketRequest, email string) (claims.QueueTicket, time.Duration, error) {
 	var row ticketSnapshot
-	if err := r.loadTicket(ctx, req, &row); err != nil {
+	if err := r.loadTicket(ctx, req, email, &row); err != nil {
 		return claims.QueueTicket{}, 0, err
 	}
 	// A promotion or ACK can still commit with a pre-deadline timestamp.
@@ -143,7 +146,7 @@ func (r *Repository) readTicket(ctx context.Context, req claims.TicketRequest) (
 		if err != nil {
 			return claims.QueueTicket{}, 0, operationError(err)
 		}
-		if err = r.loadTicket(ctx, req, &row); err != nil {
+		if err = r.loadTicket(ctx, req, email, &row); err != nil {
 			return claims.QueueTicket{}, 0, err
 		}
 	}
@@ -163,7 +166,7 @@ func (r *Repository) readTicket(ctx context.Context, req claims.TicketRequest) (
 func (r *Repository) mutateTicket(ctx context.Context, actor claims.Actor, req claims.TicketRequest) error {
 	var groupID uint64
 	p := req.Principal
-	err := r.client.Get(ctx, &groupID, `SELECT group_id FROM claim_queue WHERE ticket_id = ? AND principal_kind = ? AND principal_issuer = ? AND principal_id = ?`, req.TicketID, p.Kind, p.Issuer, p.ID)
+	err := r.client.Get(ctx, &groupID, `SELECT group_id FROM claim_queue q WHERE `+ticketOwner, req.TicketID, p.Kind, p.Issuer, p.ID, actor.Email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return claims.NewError(claims.NotFound, "ticket not found")
 	}

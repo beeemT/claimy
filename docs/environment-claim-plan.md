@@ -356,8 +356,8 @@ A grant creates an ordinary claim with a five-minute provisional expiry.
 Do not extend it before acknowledgement (ACK). Without ACK, the grant expires and other eligible requests can proceed.
 On ACK, calculate the default expiry from ACK time. An explicit `expiresAt` caps the wait and provisional expiry and remains absolute.
 
-Only the original authenticated principal can read, acknowledge or cancel a ticket.
-The same email on a different GitLab job does not suffice.
+Ticket reads, acknowledgement, cancellation and wait-enabled retries require the original principal and the same canonical email.
+Neither a different job with the same email nor the same subject with a different email can claim the grant.
 Never start work on `granted`. Require `acquired` and `claim.activeNow`, plus the usual deployment authorization.
 
 ### Release and expiry changes

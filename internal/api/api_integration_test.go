@@ -759,6 +759,7 @@ func TestQueueHTTPGrantRequiresAcknowledgement(t *testing.T) {
 	server := newAPIIntegrationServer(t, fixture, verifier)
 	owner := apiIntegrationManualToken(t, key, "owner@example.test", "owner")
 	waiter := apiIntegrationManualToken(t, key, "waiter@example.test", "waiter")
+	renamed := apiIntegrationManualToken(t, key, "renamed@example.test", "waiter")
 	request := map[string]any{
 		"group": "queue", "environments": []string{"sandbox"}, "requestId": "owner", "waitTimeout": "1m",
 	}
@@ -775,6 +776,8 @@ func TestQueueHTTPGrantRequiresAcknowledgement(t *testing.T) {
 	assertAPIError(t, server.request(t, http.MethodGet, path, owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
 	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", waiter, nil), http.StatusConflict, client.ErrorDetailCodeConflict)
 	assertAPIError(t, server.request(t, http.MethodDelete, path, owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodGet, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodDelete, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
 
 	released := server.request(t, http.MethodPost, "/v1/claims/"+blocker.ID+"/release", owner, map[string]string{"requestId": "release"})
 	if released.status != http.StatusOK {
@@ -790,11 +793,14 @@ func TestQueueHTTPGrantRequiresAcknowledgement(t *testing.T) {
 		t.Fatalf("pre-ack replay = %d %s", replayed.status, replayed.body)
 	}
 	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
 	ack := server.request(t, http.MethodPost, path+"/ack", waiter, nil)
 	acquired := decodeAPIResponse[client.QueueTicket](t, ack)
 	if ack.status != http.StatusOK || acquired.Status != "acquired" || acquired.Claim == nil || !acquired.Claim.ActiveNow || acquired.Claim.OwnerEmail != "waiter@example.test" {
 		t.Fatalf("ack = %d %s", ack.status, ack.body)
 	}
+	assertAPIError(t, server.request(t, http.MethodGet, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodPost, acquire, renamed, request), http.StatusConflict, client.ErrorDetailCodeConflict)
 	cancel := server.request(t, http.MethodDelete, path, waiter, nil)
 	after := decodeAPIResponse[client.QueueTicket](t, cancel)
 	if cancel.status != http.StatusOK || after.Status != "acquired" || after.Claim == nil || !after.Claim.ActiveNow || after.Claim.Id != acquired.Claim.Id {

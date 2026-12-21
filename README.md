@@ -452,7 +452,8 @@ Catalog reads never register or mutate resources.
 Immediate acquisition and busy results return HTTP 200.
 To wait instead of receiving `acquired:false`, include `waitTimeout`, a Go duration string of at least `1us`.
 With `waitTimeout`, a conflict returns HTTP 202 and `{"ticketId":"…","status":"queued"}`.
-Only the original authenticated user or GitLab job can access the ticket. Other callers get 404, even with the same email.
+Ticket access requires both the original user or GitLab job and the same verified email. Otherwise the server returns 404.
+If the email changes, start a new acquisition with a new request ID. The old ticket cannot be acknowledged with the new email.
 
 Poll until the ticket leaves `queued`. On `granted`, send the ACK.
 The grant is an ordinary claim with a five-minute provisional expiry. You cannot extend it before ACK.

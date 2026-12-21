@@ -1,5 +1,6 @@
 -- +goose Up
-CREATE TABLE queue_schedule (
+-- MySQL commits DDL before Goose records the version. Allow a retry after interruption.
+CREATE TABLE IF NOT EXISTS queue_schedule (
     group_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
     wake_at DATETIME(6) NULL,
     KEY idx_queue_wake_at (wake_at),
@@ -9,7 +10,7 @@ CREATE TABLE queue_schedule (
 ALTER TABLE request_results
     MODIFY outcome ENUM('acquired', 'busy', 'released', 'expiry_changed', 'queued') NOT NULL;
 
-CREATE TABLE claim_queue (
+CREATE TABLE IF NOT EXISTS claim_queue (
     seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     ticket_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     group_id BIGINT UNSIGNED NOT NULL,

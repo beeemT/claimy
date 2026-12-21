@@ -55,6 +55,12 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 		return AcquireResult{}, invalid("waitTimeout must be at least one microsecond")
 	}
 	wait := request.WaitTimeout.Truncate(time.Microsecond)
+	var waitOwner string
+	if wait > 0 {
+		// Deferred ownership depends on the email used for conflict checks.
+		// Leave existing immediate-acquire hashes unchanged.
+		waitOwner = canonical.Email
+	}
 
 	var expiry *time.Time
 	expiryMode := "default"
@@ -76,6 +82,7 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 		ExpiryMode   string        `json:"expiryMode"`
 		ExpiresAt    string        `json:"expiresAt,omitempty"`
 		WaitTimeout  time.Duration `json:"waitTimeout,omitempty"`
+		WaitOwner    string        `json:"waitOwner,omitempty"`
 	}{
 		Operation:    "acquire/v1",
 		Scope:        Scope{Group: group, App: app},
@@ -83,6 +90,7 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 		ExpiryMode:   expiryMode,
 		ExpiresAt:    expiryHash,
 		WaitTimeout:  wait,
+		WaitOwner:    waitOwner,
 	})
 	if err != nil {
 		return AcquireResult{}, err
