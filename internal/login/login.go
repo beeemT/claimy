@@ -236,12 +236,35 @@ func fetchClaimyIdentity(ctx context.Context, timeout time.Duration, httpClient 
 	return identity, nil
 }
 
-// Token refreshes a saved login and returns its verified ID token.
-func Token(ctx context.Context, server string, timeout time.Duration) (idToken string, tokenErr error) {
+// Session keeps a verified ID token for a single CLI invocation.
+type Session struct {
+	server   string
+	timeout  time.Duration
+	issuer   string
+	clientID string
+	identity verifiedIdentity
+}
+
+// NewSession binds a saved login to one Claimy server.
+func NewSession(server string, timeout time.Duration) *Session {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+
+	return &Session{server: server, timeout: timeout}
+}
+
+// Token refreshes the saved login only when the ID token is near expiry.
+func (s *Session) Token(ctx context.Context) (idToken string, tokenErr error) {
 	if ctx == nil {
 		return "", errors.New("login context is required")
 	}
-	normalizedServer, err := normalizeServer(server)
+	if time.Until(s.identity.expiry) > 5*time.Second {
+		return s.identity.idToken, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	normalizedServer, err := normalizeServer(s.server)
 	if err != nil {
 		return "", err
 	}
@@ -255,6 +278,7 @@ func Token(ctx context.Context, server string, timeout time.Duration) (idToken s
 	defer func() {
 		if err := releaseLoginLock(lock); err != nil {
 			idToken = ""
+			s.identity.expiry = time.Time{}
 			tokenErr = errors.Join(tokenErr, err)
 		}
 	}()
@@ -264,7 +288,11 @@ func Token(ctx context.Context, server string, timeout time.Duration) (idToken s
 		return "", err
 	}
 
-	return refreshLoginCredential(ctx, normalizedServer, timeout, credential)
+	if s.identity.idToken != "" && (credential.Issuer != s.issuer || credential.ClientID != s.clientID || credential.Subject != s.identity.subject || credential.Email != s.identity.email) {
+		return "", errors.New("login identity changed")
+	}
+
+	return s.refreshLoginCredential(ctx, normalizedServer, s.timeout, credential)
 }
 
 func loadCredential(server string) (storedCredential, error) {
@@ -283,7 +311,7 @@ func loadCredential(server string) (storedCredential, error) {
 	return credential, nil
 }
 
-func refreshLoginCredential(ctx context.Context, server string, timeout time.Duration, credential storedCredential) (string, error) {
+func (s *Session) refreshLoginCredential(ctx context.Context, server string, timeout time.Duration, credential storedCredential) (string, error) {
 	httpClient := newHTTPClient(timeout)
 	config, err := fetchLoginConfig(ctx, server, timeout, httpClient)
 	if err != nil {
@@ -311,6 +339,7 @@ func refreshLoginCredential(ctx context.Context, server string, timeout time.Dur
 	if err := persistRotatedRefreshToken(credential, server, token.RefreshToken); err != nil {
 		return "", err
 	}
+	s.issuer, s.clientID, s.identity = issuer, credential.ClientID, identity
 
 	return identity.idToken, nil
 }

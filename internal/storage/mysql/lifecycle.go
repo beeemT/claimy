@@ -131,8 +131,8 @@ func (r *Repository) Release(ctx context.Context, actor claims.Actor, request cl
 	}
 
 	var result claims.MutationResult
-	err = r.withTransaction(ctx, false, func(tx *sql.Tx) error {
-		return r.releaseInTransaction(ctx, tx, actor, request, key, groupID, &result)
+	err = r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
+		return r.releaseInTransaction(ctx, tx, actor, request, key, groupID, &result, changed)
 	})
 	if err != nil {
 		if isDuplicateKey(err) {
@@ -145,7 +145,7 @@ func (r *Repository) Release(ctx context.Context, actor claims.Actor, request cl
 	return result, nil
 }
 
-func (r *Repository) releaseInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.ReleaseRequest, key resultKey, groupID uint64, result *claims.MutationResult) error {
+func (r *Repository) releaseInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.ReleaseRequest, key resultKey, groupID uint64, result *claims.MutationResult, changed *ticketChanges) error {
 	opTime, err := r.lockExistingGroupAndTime(ctx, tx, groupID)
 	if err != nil {
 		return err
@@ -161,7 +161,11 @@ func (r *Repository) releaseInTransaction(ctx context.Context, tx *sql.Tx, actor
 		return err
 	}
 
-	return r.releaseClaim(ctx, tx, actor, request, key, record, opTime, result)
+	if err = r.releaseClaim(ctx, tx, actor, request, key, record, opTime, result); err != nil {
+		return err
+	}
+
+	return promoteAfterRelease(ctx, tx, groupID, opTime, changed)
 }
 
 func (r *Repository) releaseClaim(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.ReleaseRequest, key resultKey, record claimRecord, opTime time.Time, result *claims.MutationResult) error {
@@ -173,29 +177,34 @@ func (r *Repository) releaseClaim(ctx context.Context, tx *sql.Tx, actor claims.
 		return saveResult(ctx, tx, actor, key, request.PayloadHash, "released", request.ClaimID, *result, opTime,
 			resultRetention(terminalTime(record.Claim.ExpiresAt, record.Claim.ReleasedAt)))
 	}
+	if err := recordRelease(ctx, tx, actor, &record, opTime); err != nil {
+		return err
+	}
+	*result = claims.MutationResult{Changed: true, Claim: record.Claim}
+
+	return saveResult(ctx, tx, actor, key, request.PayloadHash, "released", request.ClaimID, *result, opTime, resultRetention(opTime))
+}
+
+func recordRelease(ctx context.Context, tx *sql.Tx, actor claims.Actor, record *claimRecord, opTime time.Time) error {
+	id := record.Claim.ID
 	if record.Claim.Revision == math.MaxUint32 {
 		return storageError(errors.New("claim revision is exhausted"))
 	}
 	nextRevision := record.Claim.Revision + 1
-	if err := closeOpenVersion(ctx, tx, request.ClaimID, opTime); err != nil {
+	if err := closeOpenVersion(ctx, tx, id, opTime); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE claims SET released_at = ?, revision = ? WHERE id = ?`, datetimeArg(opTime), nextRevision, request.ClaimID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE claims SET released_at = ?, revision = ? WHERE id = ?`, datetimeArg(opTime), nextRevision, id); err != nil {
 		return err
 	}
-	if err := insertVersion(ctx, tx, request.ClaimID, nextRevision, opTime, nil, record.Claim.ExpiresAt, true, actor, "released"); err != nil {
+	if err := insertVersion(ctx, tx, id, nextRevision, opTime, nil, record.Claim.ExpiresAt, true, actor, "released"); err != nil {
 		return err
 	}
 	record.Claim.Revision = nextRevision
 	record.Claim.ReleasedAt = &opTime
 	record.Claim.ActiveNow = false
-	*result = claims.MutationResult{Changed: true, Claim: record.Claim}
-	retainUntil := resultRetention(terminalTime(record.Claim.ExpiresAt, record.Claim.ReleasedAt))
-	if err := refreshClaimResultRetention(ctx, tx, request.ClaimID, retainUntil); err != nil {
-		return err
-	}
 
-	return saveResult(ctx, tx, actor, key, request.PayloadHash, "released", request.ClaimID, *result, opTime, retainUntil)
+	return refreshClaimResultRetention(ctx, tx, id, resultRetention(opTime))
 }
 
 // ChangeExpiry records an expiry change for a claim.
@@ -262,6 +271,13 @@ func (r *Repository) changeClaimExpiry(ctx context.Context, tx *sql.Tx, actor cl
 	if record.ReleasedAt.Valid || !record.Claim.ExpiresAt.After(opTime) {
 		return claims.NewError(claims.ConflictError, "inactive claim cannot be changed")
 	}
+	var pending bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM claim_queue WHERE claim_id = ? AND status = 'granted')`, request.ClaimID).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return claims.NewError(claims.ConflictError, "a provisional grant must be acknowledged before changing expiry")
+	}
 	expectedRevision := record.Claim.Revision
 	if request.ExpectedRevision != nil {
 		expectedRevision = *request.ExpectedRevision
@@ -280,33 +296,39 @@ func (r *Repository) changeClaimExpiry(ctx context.Context, tx *sql.Tx, actor cl
 		return saveResult(ctx, tx, actor, key, request.PayloadHash, "expiry_changed", request.ClaimID, *result, opTime, retainUntil)
 	}
 
-	return updateClaimExpiry(ctx, tx, actor, request, key, record, opTime, expiresAt, result)
+	if err := recordExpiry(ctx, tx, actor, &record, opTime, expiresAt); err != nil {
+		return err
+	}
+	*result = claims.MutationResult{Changed: true, Claim: record.Claim}
+
+	return saveResult(ctx, tx, actor, key, request.PayloadHash, "expiry_changed", request.ClaimID, *result, opTime, resultRetention(expiresAt))
 }
 
-func updateClaimExpiry(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.ExpiryRequest, key resultKey, record claimRecord, opTime, expiresAt time.Time, result *claims.MutationResult) error {
+func recordExpiry(ctx context.Context, tx *sql.Tx, actor claims.Actor, record *claimRecord, opTime, expiresAt time.Time) error {
+	id := record.Claim.ID
 	if record.Claim.Revision == math.MaxUint32 {
 		return storageError(errors.New("claim revision is exhausted"))
 	}
 	nextRevision := record.Claim.Revision + 1
-	if err := closeOpenVersion(ctx, tx, request.ClaimID, opTime); err != nil {
+	if err := closeOpenVersion(ctx, tx, id, opTime); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE claims SET expires_at = ?, revision = ? WHERE id = ?`, datetimeArg(expiresAt), nextRevision, request.ClaimID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE claims SET expires_at = ?, revision = ? WHERE id = ?`, datetimeArg(expiresAt), nextRevision, id); err != nil {
 		return err
 	}
-	if err := insertVersion(ctx, tx, request.ClaimID, nextRevision, opTime, nil, expiresAt, false, actor, "expiry_changed"); err != nil {
+	if err := insertVersion(ctx, tx, id, nextRevision, opTime, nil, expiresAt, false, actor, "expiry_changed"); err != nil {
 		return err
+	}
+	if expiresAt.Before(record.Claim.ExpiresAt) {
+		if _, err := tx.ExecContext(ctx, `UPDATE queue_schedule SET wake_at = ? WHERE group_id = ? AND wake_at > ?`, datetimeArg(expiresAt), record.GroupID, datetimeArg(expiresAt)); err != nil {
+			return err
+		}
 	}
 	record.Claim.ExpiresAt = expiresAt
 	record.Claim.Revision = nextRevision
 	record.Claim.ActiveNow = true
-	*result = claims.MutationResult{Changed: true, Claim: record.Claim}
-	retainUntil := resultRetention(expiresAt)
-	if err := refreshClaimResultRetention(ctx, tx, request.ClaimID, retainUntil); err != nil {
-		return err
-	}
 
-	return saveResult(ctx, tx, actor, key, request.PayloadHash, "expiry_changed", request.ClaimID, *result, opTime, retainUntil)
+	return refreshClaimResultRetention(ctx, tx, id, resultRetention(expiresAt))
 }
 
 func (r *Repository) lookupMutationReplay(ctx context.Context, key resultKey, payloadHash [32]byte) (claims.MutationResult, bool, error) {

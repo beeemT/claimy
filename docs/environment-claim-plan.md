@@ -106,8 +106,9 @@ oapi-codegen v2.4.1 generates shared typed models and HTTP transport in `pkg/cli
 `go generate ./...` is authoritative. Matching Go tool directives and generated-drift checks are implemented.
 `pkg/client.New` adds a bounded default timeout, bearer authentication, typed errors, and acquisition-response checks.
 The root `claimy` CLI uses this public client for claims, catalog, and browser-login metadata/identity commands.
-Stable request IDs remain caller-owned; the client and CLI do not retry mutations.
-Acquisition exits with 0 for acquired and active, 1 for busy or an inactive replay, and 2 for failures.
+Callers supply stable request IDs. Only opt-in waits retry transient failures automatically.
+Acquisition exits with 0 for an active claim and 1 for busy, inactive replay, or an expired or cancelled ticket.
+Failures exit with 2.
 `claimy serve` starts the server. Bare or unknown commands cannot start it. The Docker image defaults to `serve`.
 See `README.md` for client examples, commands, authentication, and output formats.
 
@@ -328,7 +329,7 @@ At the exact expiry instant, it is inactive.
 A same-owner claim makes `free=false` and sets `allowedForCaller=true`.
 It does not block a new independent claim from that owner.
 An overlapping different-owner claim makes `free=false` and `allowedForCaller=false`.
-It makes acquisition return busy.
+It makes acquisition return busy unless the caller opts to wait.
 
 Conflicts include the existing claim ID, owner, app/group scope, environment intersection, source, and expiry so CI and Chat can report the reason.
 A group claim covers an app registered in the future because conflict and query rules match by `group_id`, not by a registration-time membership snapshot.
@@ -341,6 +342,24 @@ A busy both-environment request returns the blocking claims.
 It commits no claim or partial environment rows.
 It never acquires only one environment.
 
+### Optional wait
+
+REST and CI can request a durable ticket instead of a busy result. Google Chat cannot queue.
+Grant the oldest eligible request automatically. Skip blocked requests without reserving any part of their scope.
+For example, a blocked group request does not prevent acquisition of a free app.
+This favors utilization over strict order. A broad request can time out under sustained contention.
+
+The server starts `waitTimeout` at enqueue. It limits time to grant only.
+A grant creates an ordinary claim with a five-minute provisional expiry.
+Do not extend it before acknowledgement (ACK). Without ACK, the grant expires and other eligible requests can proceed.
+On ACK, calculate the default expiry from ACK time. An explicit `expiresAt` caps the wait and provisional expiry and remains absolute.
+
+Only the original authenticated principal can read, acknowledge or cancel a ticket.
+The same email on a different GitLab job does not suffice.
+Never start work on `granted`. Require `acquired` and `claim.activeNow`, plus the usual deployment authorization.
+
+### Release and expiry changes
+
 Release addresses one claim ID and never releases other overlapping claims.
 An expiry update preserves the claim ID, scope, owner, source, and environments.
 It increments only the revision.
@@ -348,7 +367,7 @@ It increments only the revision.
 Any authenticated team member can release or change any claim's expiry, including another member's manual or CI claim.
 The same permission applies through REST and Google Chat.
 Every action records the actor and channel.
-An expiry edit requires the expected revision and an active claim.
+An expiry edit requires the expected revision and an active, non-provisional claim.
 
 A stale revision or inactive/expired claim returns a conflict.
 It cannot resurrect the claim.
@@ -419,7 +438,9 @@ Use opaque UUID strings for public claim IDs and internal unsigned numeric IDs f
 | `claims` | `id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PK`; `group_id BIGINT UNSIGNED NOT NULL FK app_groups(id)`; nullable `app_id BIGINT UNSIGNED`; `owner_email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL`; `source ENUM('manual','ci') NOT NULL`; nullable `gitlab_issuer VARCHAR(255)`, `gitlab_project_id VARCHAR(128)`, `gitlab_job_id VARCHAR(128)`, `gitlab_user_id VARCHAR(128)`; `created_at`, `expires_at` `DATETIME(6) NOT NULL`; nullable `released_at DATETIME(6)`; `revision INT UNSIGNED NOT NULL`; composite FK `(group_id,app_id)` to `apps(group_id,id)`; checks `expires_at > created_at`, `released_at IS NULL OR released_at >= created_at`, and CI identity fields are all present iff `source='ci'` | `(group_id,app_id,released_at,expires_at)` and `(group_id,released_at,expires_at)` for group/app active-claim lookups. No unique active-target key: intentional same-owner overlap is allowed. |
 | `claim_environments` | `claim_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL FK claims(id)`; `environment ENUM('sandbox','prod') NOT NULL`; `PRIMARY KEY(claim_id,environment)` | `(environment,claim_id)` supports environment-first conflict/query lookups. One row per environment; insert both rows atomically. |
 | `claim_versions` | `claim_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL FK claims(id)`; `revision INT UNSIGNED NOT NULL`; `valid_from DATETIME(6) NOT NULL`; nullable `valid_to DATETIME(6)`; `expires_at DATETIME(6) NOT NULL`; `released BOOLEAN NOT NULL`; `actor_email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL`; `actor_issuer VARCHAR(255) NOT NULL`; `actor_subject VARCHAR(128) NOT NULL`; `channel ENUM('rest','gitlab_ci','google_chat') NOT NULL`; `action ENUM('acquired','expiry_changed','released') NOT NULL`; `PRIMARY KEY(claim_id,revision)`; check `expires_at > valid_from`, `valid_to IS NULL OR valid_to >= valid_from`; generated `open_marker TINYINT GENERATED ALWAYS AS (IF(valid_to IS NULL,1,NULL)) STORED` with `UNIQUE(claim_id,open_marker)` | `(claim_id,valid_from,revision)` and `(valid_from,valid_to,claim_id,revision)` support per-claim and as-of queries. The generated unique marker permits many closed versions but only one open version. A closed row is immutable except for setting `valid_to` once. |
-| `request_results` | `principal_kind ENUM('gitlab_job','rest_user','google_chat_user') NOT NULL`; ASCII `principal_issuer VARCHAR(255) NOT NULL`, `principal_id VARCHAR(128) NOT NULL`, `request_id VARCHAR(128) NOT NULL`; `payload_sha256 BINARY(32) NOT NULL`; `outcome ENUM('acquired','busy','released','expiry_changed') NOT NULL`; nullable `claim_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin FK claims(id)`; `response_json JSON NOT NULL`; `created_at`, `retain_until DATETIME(6) NOT NULL`; primary key `(principal_kind,principal_issuer,principal_id,request_id)` | `retain_until` index for bounded cleanup. Stores the original outcome/response and makes the idempotency key unique across groups. |
+| `request_results` | `principal_kind ENUM('gitlab_job','rest_user','google_chat_user') NOT NULL`; ASCII `principal_issuer VARCHAR(255) NOT NULL`, `principal_id VARCHAR(128) NOT NULL`, `request_id VARCHAR(128) NOT NULL`; `payload_sha256 BINARY(32) NOT NULL`; `outcome ENUM('acquired','busy','released','expiry_changed','queued') NOT NULL`; nullable `claim_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin FK claims(id)`; `response_json JSON NOT NULL`; `created_at`, `retain_until DATETIME(6) NOT NULL`; primary key `(principal_kind,principal_issuer,principal_id,request_id)` | `retain_until` index for bounded cleanup. Stores the replay response and makes the idempotency key unique across groups. |
+| `claim_queue` | One ticket per queued request, with group, optional app, environments, owner, wait deadline, requested expiry, status, and optional grant ID. Deleted with its request result. | Ticket ID for principal-scoped lookup; `(group_id,status,seq)` for oldest eligible selection. |
+| `queue_schedule` | One row per group that has queued requests. `wake_at` is null when no work remains. | Indexed next deadline for automatic promotion. |
 
 Use a consistent app-level canonical form for `owner_email`.
 Compare only the authenticated account email snapshot and do not infer aliases.
@@ -438,8 +459,9 @@ For GitLab, include issuer, project, and job.
 For REST, include issuer and subject.
 For Chat, include issuer, user, and the message-derived request key defined below.
 
-Identical replays return the original outcome.
-Acquisition replays also return current `activeNow`.
+Identical retries of a queued request return the original ticket until ACK, then the successful acquisition.
+Other replays return the original outcome.
+Successful acquisition replays also return current `activeNow`.
 A different payload with the same key returns 409.
 If a cross-group request loses the unique-key race, roll back provisional registration before reading the winning result.
 
@@ -485,21 +507,26 @@ Use `WithErrorMapper` and `WithErrorHandler` for HTTP error mechanics, while Cla
 
 | Method and path | Request | Result |
 |---|---|---|
-| `POST /v1/claims/acquire` | `{group, app?, environments:["sandbox","prod"], expiresAt?, requestId}`; select one or both environments; omitted `app` means whole group | HTTP 200 with `{acquired:true,claim:{id,scope,environments,ownerEmail,expiresAt,revision,activeNow:true}}`, or HTTP 200 `{acquired:false,conflicts:[...]}` for a busy result only. |
+| `POST /v1/claims/acquire` | `{group, app?, environments:["sandbox","prod"], expiresAt?, waitTimeout?, requestId}`. Use a Go duration string of at least `1us` for `waitTimeout`. | HTTP 200 with `acquired` and either `claim` or `conflicts`. If blocked and waiting, HTTP 202 with `{ticketId,status:"queued"}`. |
+| `GET /v1/queue/{id}` | Optional `wait` duration (0–20s, default 0) | Long poll while queued. Return `{ticketId,status,claim?}`. Only `acquired` includes a claim. |
+| `POST /v1/queue/{id}/ack` | No body | Acknowledge the grant and return the ticket. HTTP 409 if still queued. |
+| `DELETE /v1/queue/{id}` | No body | Cancel a queued or granted ticket. Return the ticket without releasing an acknowledged claim. |
 | `POST /v1/claims/query` | Read filters for group/app/environment and optional RFC3339 `at` | Current, retained historical, or current-state future projection; include `known`, `at`, `projected`, `free`, `allowedForCaller`, and matching/inherited claim details. Never registers a resource. |
 | `POST /v1/claims/{id}/release` | Mutation request ID | Any authenticated team member may release exactly that manual or CI claim. Append actor history, or report it already inactive. No owner-only or administrator permission check. |
 | `PATCH /v1/claims/{id}` | `{expiresAt,expectedRevision,requestId}` | Change only expiry, validate active state and revision, and append history. |
 | `POST /v1/catalog/groups/query`, `GET /v1/catalog/groups/{group}`, `POST /v1/catalog/groups/{group}/apps/query` | Read-only pagination/filter or one catalog identity | SQLH list/read view. No endpoint registers or edits catalog data. |
 
-Require request IDs for every mutating API action.
+Ticket operations return HTTP 200 on success and 404 for an unknown ticket or a different principal.
+ACK and cancellation are idempotent by principal and ticket ID. Both preserve terminal `cancelled` and `expired` states.
+Require request IDs for claim mutations.
 The acquire JSON field is `requestId`.
 Release and expiry requests use the same field.
 Sort environments before hashing.
 Normalize slugs and convert explicit offset expiry to UTC before hashing.
 
 Preserve the difference between omitted/default expiry and explicit expiry.
-Compute default expiry only on the first execution.
-Identical retries return the stored first result, including its claim ID and expiry.
+Compute default expiry only once, at immediate acquisition or ACK.
+Successful retries return the stored claim ID and expiry.
 They do not compute a new default expiry.
 
 A busy replay stays busy even if the resource later becomes free.
@@ -543,10 +570,10 @@ Busy returns HTTP 200 with `acquired:false`.
 Auth, validation, revision, network, and storage errors are distinct failures that block deployment.
 Never translate a transport, auth, or storage error to busy or false.
 
-The caller must make one explicit acquisition request and branch on HTTP status and JSON.
-It must not build a retry loop.
+Make one logical acquisition request. Do not retry busy results in a loop.
+On HTTP 202, poll the ticket and acknowledge the grant. After a disconnect, resume the same request as the same job.
 Use a unique request ID for a deliberate new attempt.
-A same-ID retry after a lost response returns the original result.
+A GitLab job retry has a new identity and cannot resume the previous job's ticket.
 Release the returned claim ID after deployment in a best-effort `after_script`.
 Expiry is the fallback if the runner stops.
 Do not let release failure erase the deployment result.
@@ -560,11 +587,12 @@ Use Bash, `curl`, and `jq`.
 Set `CLAIMY_URL`, `CLAIMY_ID_TOKEN`, `CLAIMY_GROUP`, `CLAIMY_REQUEST_ID`, and `CLAIMY_ENVIRONMENTS`.
 For example, use `CLAIMY_ENVIRONMENTS='["sandbox","prod"]'`.
 Omit `CLAIMY_APP` for the whole group and `CLAIMY_EXPIRES_AT` for default expiry.
+Set `CLAIMY_WAIT_TIMEOUT=5m` to opt in. Allow enough job and token lifetime for the wait, deployment and release.
 Generate and preserve one request ID before the request. Disable shell tracing.
 
 Exit 0 returns the claim ID and permits deployment.
-Exit 1 means busy or an inactive replay. Exit 2 means a request failure.
-The script sends exactly one acquire request and never retries automatically.
+Exit 1 means busy, an inactive replay, or an expired or cancelled ticket. Exit 2 means a request failure.
+Without a wait, the script sends exactly one acquire request and never retries automatically.
 Release the successful claim with a new mutation request ID.
 An expired job token can make cleanup fail. Expiry remains the fallback.
 
@@ -658,10 +686,10 @@ Concurrency tests must use independent DB connections and barriers to prove the 
 ## Implementation sequence
 
 1. **Public setup and tooling.** Public modules, safe examples, pinned tools, generators, hooks, Docker, and CI are implemented. The MIT license is unchanged.
-2. **Bootstrap and deployment contract.** Runtime initialization requires MySQL 8.0.16 or later, UTC sessions, and the six InnoDB tables; MariaDB is not supported. Goose applies explicit migrations. Authenticated routes share one SQLC runtime. Database shutdown follows HTTP drain.
-3. **Schema and transactional core.** Six tables, permanent group locks, operation-time acquisition, atomic environments, conflict checks, and global idempotency are implemented. Independent-pool barrier tests cover the races and rollback.
+2. **Bootstrap and deployment contract.** Runtime initialization requires MySQL 8.0.16 or later, UTC sessions, and the eight InnoDB tables; MariaDB is not supported. Goose applies explicit migrations. Authenticated routes share one SQLC runtime. Database shutdown follows HTTP drain.
+3. **Schema and transactional core.** Permanent group locks serialize acquisition, promotion, and ACK. Environment sets are atomic. Independent-pool barrier tests cover races and rollback.
 4. **Lifecycle and temporal reads.** Release, revision-checked expiry changes, immutable versions, current/history/projection queries, and terminal-time retention are implemented. Expired claims cannot be revived.
-5. **REST and CI identity.** Generated typed requests, read-only SQLH catalogs, signed GitLab identity, and one-shot shell callers are implemented. Registered-route tests use real MySQL and signed tokens.
+5. **REST and CI identity.** Generated typed requests, read-only SQLH catalogs, signed GitLab identity, and shell callers support immediate or queued acquisition. Registered-route tests use real MySQL and signed tokens.
 6. **Chat adapter.** Service-token and human-user verification, allowed spaces, structured commands, formatting, and message idempotency are implemented. Signed Chat/MySQL tests cover duplicate delivery and cross-owner management.
 7. **Staged rollout.** Configure the actual MySQL server, issuers, audiences, team domain, and Chat space before enabling consumers. Exercise a staged GitLab job and dedicated Chat space. Keep deployment protections, TLS, and database backups.
 

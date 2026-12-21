@@ -101,15 +101,32 @@ type AcquireRequest struct {
 	Scope        Scope         `json:"scope"`
 	Environments []Environment `json:"environments"`
 	ExpiresAt    *time.Time    `json:"expiresAt,omitempty"`
+	WaitTimeout  time.Duration `json:"waitTimeout,omitempty"`
 	RequestID    string        `json:"requestId"`
 	MutationMeta
 }
 
-// AcquireResult reports whether a claim was acquired and any blocking claims.
+// AcquireResult reports an acquisition, a durable wait ticket, or blocking claims.
 type AcquireResult struct {
-	Acquired  bool       `json:"acquired"`
-	Claim     *Claim     `json:"claim,omitempty"`
-	Conflicts []Conflict `json:"conflicts,omitempty"`
+	Acquired  bool         `json:"acquired"`
+	Claim     *Claim       `json:"claim,omitempty"`
+	Conflicts []Conflict   `json:"conflicts,omitempty"`
+	Ticket    *QueueTicket `json:"ticket,omitempty"`
+}
+
+// QueueTicket only exposes a usable claim after acknowledgement.
+type QueueTicket struct {
+	TicketID string `json:"ticketId"`
+	Status   string `json:"status"`
+	Claim    *Claim `json:"claim,omitempty"`
+}
+
+// TicketRequest addresses one wait by its opaque ID and authenticated principal.
+type TicketRequest struct {
+	TicketID  string
+	Action    string
+	Wait      time.Duration
+	Principal Principal
 }
 
 // QueryRequest contains claim filters. An empty Group selects all groups for Chat's list operation.
@@ -162,6 +179,7 @@ type PruneResult struct {
 // Store receives canonical, validated requests and owns atomic persistence.
 type Store interface {
 	Acquire(context.Context, Actor, AcquireRequest) (AcquireResult, error)
+	Ticket(context.Context, Actor, TicketRequest) (QueueTicket, error)
 	Query(context.Context, Actor, QueryRequest) (QueryResult, error)
 	Release(context.Context, Actor, ReleaseRequest) (MutationResult, error)
 	ChangeExpiry(context.Context, Actor, ExpiryRequest) (MutationResult, error)
@@ -171,6 +189,7 @@ type Store interface {
 // Operations is the shared boundary used by REST and Chat adapters.
 type Operations interface {
 	Acquire(context.Context, Actor, AcquireRequest) (AcquireResult, error)
+	Ticket(context.Context, Actor, TicketRequest) (QueueTicket, error)
 	Query(context.Context, Actor, QueryRequest) (QueryResult, error)
 	Release(context.Context, Actor, ReleaseRequest) (MutationResult, error)
 	ChangeExpiry(context.Context, Actor, ExpiryRequest) (MutationResult, error)

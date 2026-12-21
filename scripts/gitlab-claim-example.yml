@@ -3,6 +3,7 @@ claim:
   image: alpine:3.20
   variables:
     CLAIMY_ENVIRONMENTS: '["sandbox"]'
+    # CLAIMY_WAIT_TIMEOUT: "5m"  # Optional. Allow time for deployment and release before the token expires.
   id_tokens:
     CLAIMY_ID_TOKEN:
       aud: https://claimy.example.invalid/

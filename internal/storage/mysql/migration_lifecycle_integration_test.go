@@ -30,9 +30,15 @@ func TestMigrationLifecycle(t *testing.T) {
 
 	const claimSchema = `SELECT COUNT(*) FROM information_schema.tables
 		WHERE table_schema = DATABASE()
-		AND table_name IN ('app_groups', 'apps', 'claims', 'claim_environments', 'claim_versions', 'request_results')`
-	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 6 {
+		AND table_name IN ('app_groups', 'apps', 'claims', 'claim_environments', 'claim_versions', 'request_results', 'claim_queue', 'queue_schedule')`
+	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 8 {
 		t.Fatalf("fixture did not start with the complete claim schema: tables=%d", tables)
+	}
+	if _, err = provider.Down(ctx); err != nil {
+		t.Fatalf("roll back queue migration: %v", err)
+	}
+	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 6 {
+		t.Fatalf("queue rollback did not preserve the original schema: tables=%d", tables)
 	}
 	if _, err = provider.Down(ctx); err != nil {
 		t.Fatalf("roll back claim migration: %v", err)
@@ -43,7 +49,7 @@ func TestMigrationLifecycle(t *testing.T) {
 	if _, err = provider.Up(ctx); err != nil {
 		t.Fatalf("reapply claim migration: %v", err)
 	}
-	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 6 {
+	if tables := countRows(t, fixture.SQLDB, claimSchema); tables != 8 {
 		t.Fatalf("claim schema was not restored: tables=%d", tables)
 	}
 

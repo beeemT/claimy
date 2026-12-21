@@ -19,7 +19,8 @@ const defaultHTTPTimeout = 30 * time.Second
 // API is the public Claimy HTTP client. Its methods use the generated
 // transport and wire models from this package.
 type API struct {
-	client *ClientWithResponses
+	client   *ClientWithResponses
+	pollWait time.Duration
 }
 
 // New constructs a Claimy API client for server. Unless overridden with
@@ -32,12 +33,18 @@ func New(server string, opts ...ClientOption) (*API, error) {
 	allOpts := make([]ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, WithHTTPClient(&http.Client{Timeout: defaultHTTPTimeout}))
 	allOpts = append(allOpts, opts...)
-	generated, err := NewClientWithResponses(server, allOpts...)
+	generated, err := NewClient(server, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("client: create API client: %w", err)
 	}
 
-	return &API{client: generated}, nil
+	pollWait := 20 * time.Second
+	if transport, ok := generated.Client.(*http.Client); ok && transport.Timeout > 0 {
+		// Leave room for the request and response around the server's long poll.
+		pollWait = min(pollWait, transport.Timeout-transport.Timeout/4)
+	}
+
+	return &API{client: &ClientWithResponses{ClientInterface: generated}, pollWait: pollWait}, nil
 }
 
 // WithBearerToken adds a bearer token to every request. Tokens must be
@@ -248,14 +255,14 @@ func validateQueryResponse(body []byte) error {
 	return nil
 }
 
-func validateMutationResponse(body []byte, response *MutationResponse, operation string) error {
+func validateMutationResponse(body []byte, claim *Claim, operation string) error {
 	var envelope struct {
 		Claim json.RawMessage `json:"claim"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil || len(bytes.TrimSpace(envelope.Claim)) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Claim), []byte("null")) {
 		return fmt.Errorf("client: %s response is missing claim", operation)
 	}
-	if response.Claim.Id == uuid.Nil {
+	if claim == nil || claim.Id == uuid.Nil {
 		return fmt.Errorf("client: %s response has no claim identifier", operation)
 	}
 
@@ -292,17 +299,28 @@ func validateLoginIdentityResponse(body []byte) error {
 	return nil
 }
 
-// Acquire acquires the requested environments or returns a valid busy result.
+// Acquire returns a claim or a busy result. With WaitTimeout, it follows a queued
+// ticket and acknowledges the grant. An expired or cancelled ticket returns a
+// *WaitError. Cancelling ctx attempts to cancel a known ticket. Always check
+// Claim.ActiveNow before starting work, including on an idempotent replay.
 func (a *API) Acquire(ctx context.Context, request AcquireRequest) (*AcquireResponse, error) {
 	generated, err := a.generated()
 	if err != nil {
 		return nil, err
 	}
-	response, err := generated.AcquireClaimWithResponse(ctx, request)
+	response, err := acquireClaim(ctx, generated, request)
 	if err != nil {
 		return nil, requestFailure("acquire", err)
 	}
-	if err := responseFailure(response.HTTPResponse, response.Body, selectErrorPayload(response.StatusCode(), response.JSON400, response.JSON401, response.JSON403, nil, response.JSON409, nil, response.JSON500)); err != nil {
+	if response.StatusCode() == http.StatusAccepted {
+		ticket := response.JSON202
+		if request.WaitTimeout == nil || ticket == nil || ticket.TicketId == uuid.Nil || ticket.Status != ticketQueued || ticket.Claim != nil {
+			return nil, responseBodyError("acquire", response.HTTPResponse, response.Body)
+		}
+
+		return a.waitForTicket(ctx, ticket.TicketId)
+	}
+	if err := responseFailure(response.HTTPResponse, response.Body, selectErrorPayload(response.StatusCode(), response.JSON400, response.JSON401, response.JSON403, response.JSON404, response.JSON409, nil, response.JSON500)); err != nil {
 		return nil, err
 	}
 	if response.JSON200 == nil {
@@ -358,7 +376,7 @@ func (a *API) Release(ctx context.Context, id string, request MutationRequest) (
 	if response.JSON200 == nil {
 		return nil, responseBodyError("release", response.HTTPResponse, response.Body)
 	}
-	if err := validateMutationResponse(response.Body, response.JSON200, "release"); err != nil {
+	if err := validateMutationResponse(response.Body, &response.JSON200.Claim, "release"); err != nil {
 		return nil, err
 	}
 
@@ -385,7 +403,7 @@ func (a *API) ChangeExpiry(ctx context.Context, id string, request ExpiryRequest
 	if response.JSON200 == nil {
 		return nil, responseBodyError("change expiry", response.HTTPResponse, response.Body)
 	}
-	if err := validateMutationResponse(response.Body, response.JSON200, "change expiry"); err != nil {
+	if err := validateMutationResponse(response.Body, &response.JSON200.Claim, "change expiry"); err != nil {
 		return nil, err
 	}
 

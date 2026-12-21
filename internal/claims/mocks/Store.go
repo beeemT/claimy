@@ -385,3 +385,75 @@ func (_c *MockStore_Release_Call) RunAndReturn(run func(context1 context.Context
 	_c.Call.Return(run)
 	return _c
 }
+
+// Ticket provides a mock function for the type MockStore
+func (_mock *MockStore) Ticket(context1 context.Context, actor claims.Actor, ticketRequest claims.TicketRequest) (claims.QueueTicket, error) {
+	ret := _mock.Called(context1, actor, ticketRequest)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Ticket")
+	}
+
+	var r0 claims.QueueTicket
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, claims.Actor, claims.TicketRequest) (claims.QueueTicket, error)); ok {
+		return returnFunc(context1, actor, ticketRequest)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, claims.Actor, claims.TicketRequest) claims.QueueTicket); ok {
+		r0 = returnFunc(context1, actor, ticketRequest)
+	} else {
+		r0 = ret.Get(0).(claims.QueueTicket)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, claims.Actor, claims.TicketRequest) error); ok {
+		r1 = returnFunc(context1, actor, ticketRequest)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockStore_Ticket_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Ticket'
+type MockStore_Ticket_Call struct {
+	*mock.Call
+}
+
+// Ticket is a helper method to define mock.On call
+//   - context1 context.Context
+//   - actor claims.Actor
+//   - ticketRequest claims.TicketRequest
+func (_e *MockStore_Expecter) Ticket(context1 interface{}, actor interface{}, ticketRequest interface{}) *MockStore_Ticket_Call {
+	return &MockStore_Ticket_Call{Call: _e.mock.On("Ticket", context1, actor, ticketRequest)}
+}
+
+func (_c *MockStore_Ticket_Call) Run(run func(context1 context.Context, actor claims.Actor, ticketRequest claims.TicketRequest)) *MockStore_Ticket_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 claims.Actor
+		if args[1] != nil {
+			arg1 = args[1].(claims.Actor)
+		}
+		var arg2 claims.TicketRequest
+		if args[2] != nil {
+			arg2 = args[2].(claims.TicketRequest)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *MockStore_Ticket_Call) Return(queueTicket claims.QueueTicket, err error) *MockStore_Ticket_Call {
+	_c.Call.Return(queueTicket, err)
+	return _c
+}
+
+func (_c *MockStore_Ticket_Call) RunAndReturn(run func(context1 context.Context, actor claims.Actor, ticketRequest claims.TicketRequest) (claims.QueueTicket, error)) *MockStore_Ticket_Call {
+	_c.Call.Return(run)
+	return _c
+}

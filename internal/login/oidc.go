@@ -81,6 +81,7 @@ type verifiedIdentity struct {
 	subject string
 	email   string
 	idToken string
+	expiry  time.Time
 }
 
 func discoverProvider(parent context.Context, issuer string, timeout time.Duration, httpClient *http.Client) (*oidc.Provider, providerMetadata, error) {
@@ -145,7 +146,7 @@ func verifyIdentityToken(parent context.Context, provider *oidc.Provider, httpCl
 		return verifiedIdentity{}, errors.New("login identity is incomplete")
 	}
 
-	return verifiedIdentity{subject: claims.Subject, email: canonicalEmail(claims.Email), idToken: rawToken}, nil
+	return verifiedIdentity{subject: claims.Subject, email: canonicalEmail(claims.Email), idToken: rawToken, expiry: verified.Expiry}, nil
 }
 
 func validateLoginConfig(config *client.LoginConfig) error {

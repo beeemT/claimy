@@ -161,11 +161,12 @@ func verifyMySQLVersion(version string) error {
 
 func verifySchema(ctx context.Context, client sqlc.Client) error {
 	var tables int
-	query := "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND engine = 'InnoDB' AND table_name IN ('app_groups','apps','claims','claim_environments','claim_versions','request_results')"
+	query := `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND engine = 'InnoDB'
+		AND table_name IN ('app_groups','apps','claims','claim_environments','claim_versions','request_results','claim_queue','queue_schedule')`
 	if err := client.Get(ctx, &tables, query); err != nil {
 		return fmt.Errorf("verify claim schema: %w", err)
 	}
-	if tables != 6 {
+	if tables != 8 {
 		return fmt.Errorf("claim schema is incomplete; apply the Goose migrations before starting the service")
 	}
 
@@ -204,6 +205,7 @@ func ready(database *sql.DB) gin.HandlerFunc {
 func Options() []gosoapp.Option {
 	return []gosoapp.Option{
 		gosoapp.WithModuleFactory("claimy-database", databaseLifetime, kernel.ModuleType(kernel.TypeBackground), kernel.ModuleStage(kernel.StageEssential)),
+		gosoapp.WithModuleFactory("claimy-queue", queue, kernel.ModuleType(kernel.TypeBackground), kernel.ModuleStage(kernel.StageApplication)),
 		gosoapp.WithModuleFactory("claimy-retention", retention, kernel.ModuleType(kernel.TypeBackground), kernel.ModuleStage(kernel.StageApplication)),
 	}
 }
@@ -218,6 +220,28 @@ func databaseLifetime(ctx context.Context, config cfg.Config, logger log.Logger)
 		<-ctx.Done()
 
 		return runtime.Client.Close()
+	}), nil
+}
+
+func queue(ctx context.Context, config cfg.Config, logger log.Logger) (kernel.Module, error) {
+	runtime, err := Provide(ctx, config, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	return kernel.NewModuleFunc(func(ctx context.Context) error {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			if err := runtime.Store.PromoteDue(ctx); err != nil && ctx.Err() == nil {
+				logger.Warn(ctx, "queue promotion failed: %s", err)
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
 	}), nil
 }
 

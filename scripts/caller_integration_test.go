@@ -4,6 +4,8 @@ package scripts
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -91,6 +95,136 @@ func TestAcquireCallerSubprocess(t *testing.T) {
 				t.Fatalf("stdout = %q, want %q", stdout, test.wantStdout)
 			}
 		})
+	}
+}
+
+type step struct {
+	request string
+	body    string
+}
+
+func TestWaitCallerSubprocess(t *testing.T) {
+	const (
+		ticketID = "7e24090a-fade-47a3-bb41-0d1ea47564da"
+		ticket   = `{"ticketId":"` + ticketID + `","status":`
+		queued   = ticket + `"queued"}`
+		granted  = ticket + `"granted"}`
+		acquired = ticket + `"acquired","claim":{"id":"` + callerClaimID + `","activeNow":true}}`
+		poll     = "GET /v1/queue/" + ticketID + "?wait=20s"
+		ack      = "POST /v1/queue/" + ticketID + "/ack"
+	)
+	for _, test := range []struct {
+		name       string
+		steps      []step
+		wantExit   int
+		wantStdout string
+	}{
+		{"lost ACK response", []step{{poll, queued}, {poll, granted}, {ack, ""}, {ack, acquired}}, 0, callerClaimID + "\n"},
+		{"previously acknowledged", []step{{poll, acquired}}, 0, callerClaimID + "\n"},
+		{"wait expired", []step{{poll, ticket + `"expired"}`}}, 1, ""},
+		{"cancelled before ACK", []step{{poll, granted}, {ack, ticket + `"cancelled"}`}}, 1, ""},
+		{"inactive replay", []step{{poll, ticket + `"acquired","claim":{"id":"` + callerClaimID + `","activeNow":false}}`}}, 1, ""},
+		{"claim before ACK", []step{{poll, ticket + `"granted","claim":{"id":"` + callerClaimID + `","activeNow":true}}`}}, 2, ""},
+		{"wrong ticket", []step{{poll, `{"ticketId":"` + callerClaimID + `","status":"granted"}`}}, 2, ""},
+		{"incomplete ACK", []step{{poll, granted}, {ack, granted}}, 2, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			steps := append([]step{{"POST " + callerAcquireURL, queued}}, test.steps...)
+			var requests atomic.Int32
+			server := waitServer(t, steps, &requests)
+			env := append(acquireEnvironment(t, server.URL), "CLAIMY_WAIT_TIMEOUT=5m")
+			code, stdout := runCaller(t, "ci-acquire.sh", env)
+			if code != test.wantExit || stdout != test.wantStdout || int(requests.Load()) != len(steps) {
+				t.Fatalf("exit %d, stdout %q, requests %d", code, stdout, requests.Load())
+			}
+		})
+	}
+}
+
+func waitServer(t *testing.T, steps []step, requests *atomic.Int32) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+callerToken {
+			t.Error("missing or incorrect bearer token")
+		}
+		i := int(requests.Add(1)) - 1
+		got := r.Method + " " + r.RequestURI
+		if i >= len(steps) || got != steps[i].request {
+			t.Errorf("unexpected request: %s", got)
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if i == 0 {
+			var body struct{ RequestID, WaitTimeout string }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.WaitTimeout != "5m" || body.RequestID != callerRequestID {
+				t.Errorf("unexpected acquire request: %+v", body)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		} else if r.ContentLength != 0 {
+			t.Errorf("unexpected body for %s", got)
+		}
+		if steps[i].body == "" {
+			panic(http.ErrAbortHandler)
+		}
+		if _, err := w.Write([]byte(steps[i].body)); err != nil {
+			t.Errorf("write ticket: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	return server
+}
+
+func TestWaitCallerInterruptCancelsTicket(t *testing.T) {
+	const ticket = "7e24090a-fade-47a3-bb41-0d1ea47564da"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	polling := make(chan struct{})
+	var cancelled atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + callerAcquireURL:
+			w.WriteHeader(http.StatusAccepted)
+			if _, err := w.Write([]byte(`{"ticketId":"` + ticket + `","status":"queued"}`)); err != nil {
+				t.Errorf("write ticket: %v", err)
+			}
+		case "GET /v1/queue/" + ticket:
+			select {
+			case polling <- struct{}{}:
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+			case <-ctx.Done():
+			}
+		case "DELETE /v1/queue/" + ticket:
+			cancelled.Store(r.Header.Get("Authorization") == "Bearer "+callerToken)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	_, source, _, _ := runtime.Caller(0)
+	cmd := exec.CommandContext(ctx, "bash", filepath.Join(filepath.Dir(source), "ci-acquire.sh"))
+	cmd.Env = append(acquireEnvironment(t, server.URL), "CLAIMY_WAIT_TIMEOUT=5m")
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-polling:
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Error(err)
+		}
+	case <-ctx.Done():
+		t.Error("caller did not start polling")
+	}
+	var exitErr *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || !cancelled.Load() || stdout.Len() != 0 {
+		t.Fatalf("interrupted caller: %v, cancelled=%t, stdout=%q", err, cancelled.Load(), stdout.String())
 	}
 }
 
@@ -174,6 +308,15 @@ func startCallerServer(t *testing.T, method, path string, response callerRespons
 			http.NotFound(w, r)
 
 			return
+		}
+		if path == callerAcquireURL {
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("invalid acquire payload: %v", err)
+			}
+			if _, ok := body["waitTimeout"]; ok {
+				t.Error("unexpected waitTimeout without opt-in")
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(response.status)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -303,6 +304,14 @@ func TestRunInputBoundariesFailBeforeHTTP(t *testing.T) {
 			args: []string{"acquire", "--group", "backend", "--environments", "both", "--request-id", "cli-test", "--output", "id", "--json"},
 		},
 		{
+			name: "sub-microsecond wait",
+			args: []string{"acquire", "--group", "backend", "--environments", "both", "--request-id", "cli-test", "--wait", "999ns"},
+		},
+		{
+			name: "zero wait",
+			args: []string{"acquire", "--group", "backend", "--environments", "both", "--request-id", "cli-test", "--wait", "0"},
+		},
+		{
 			name: "nonpositive timeout",
 			args: []string{"--timeout", "0", "query", "--group", "backend"},
 		},
@@ -310,7 +319,7 @@ func TestRunInputBoundariesFailBeforeHTTP(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(claimyTokenKey, "")
+			t.Setenv(claimyTokenKey, "test-token")
 			args := append([]string{"--url", server.URL}, test.args...)
 			var stdout, stderr strings.Builder
 			if status := Run(context.Background(), args, &stdout, &stderr); status != 2 {
@@ -405,4 +414,87 @@ func TestRunRedactsBearerTokenFromAPIError(t *testing.T) {
 	if !strings.Contains(stderr.String(), "HTTP 401") {
 		t.Fatalf("API error diagnostic omitted the HTTP status: %s", stderr.String())
 	}
+}
+
+func TestRunAcquireWait(t *testing.T) {
+	const ticketID = "11111111-1111-4111-8111-111111111111"
+	t.Setenv(claimyTokenKey, "test-token")
+	for _, tc := range []struct {
+		name, status, output string
+		wantExit             int
+		wantOutput           string
+	}{
+		{"acknowledged", "acquired", "id", 0, testClaimID + "\n"},
+		{"expired before ack", "expired", "json", 1, ""},
+		{"cancelled", "cancelled", "id", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newWaitServer(t, ticketID, tc.status)
+			defer server.Close()
+
+			var stdout, stderr strings.Builder
+			status := Run(t.Context(), []string{
+				"--url", server.URL, "--timeout", "2s", "acquire", "--group", "backend",
+				"--environments", "both", "--request-id", "test-wait", "--wait", "10m", "--output", tc.output,
+			}, &stdout, &stderr)
+			if tc.output == "json" {
+				var ticket struct {
+					ID     string `json:"ticketId"`
+					Status string `json:"status"`
+				}
+				if err := json.Unmarshal([]byte(stdout.String()), &ticket); err != nil || ticket.ID != ticketID || ticket.Status != tc.status {
+					t.Fatalf("unexpected terminal ticket: %s (%v)", stdout.String(), err)
+				}
+			}
+			if status != tc.wantExit || (tc.output == "id" && stdout.String() != tc.wantOutput) {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want %d, %q", status, stdout.String(), stderr.String(), tc.wantExit, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func newWaitServer(t *testing.T, ticketID, outcome string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	send := func(w http.ResponseWriter, status string) {
+		claim := ""
+		if status == "acquired" {
+			claim = `,"claim":{"id":"` + testClaimID + `","activeNow":true}`
+		}
+		if _, err := fmt.Fprintf(w, `{"ticketId":%q,"status":%q%s}`, ticketID, status, claim); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}
+	mux.HandleFunc("POST /v1/claims/acquire", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			WaitTimeout string `json:"waitTimeout"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.WaitTimeout != "10m" {
+			t.Errorf("waitTimeout = %q, err = %v", body.WaitTimeout, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		send(w, "queued")
+	})
+	mux.HandleFunc("GET /v1/queue/"+ticketID, func(w http.ResponseWriter, r *http.Request) {
+		if wait, err := time.ParseDuration(r.URL.Query().Get("wait")); err != nil || wait <= 0 || wait >= 2*time.Second {
+			t.Errorf("poll duration does not fit request timeout: %s", r.URL)
+		}
+		if outcome == "cancelled" {
+			send(w, outcome)
+
+			return
+		}
+		send(w, "granted")
+	})
+	mux.HandleFunc("POST /v1/queue/"+ticketID+"/ack", func(w http.ResponseWriter, _ *http.Request) {
+		send(w, outcome)
+	})
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Error("missing bearer token")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		mux.ServeHTTP(w, r)
+	}))
 }
