@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	queued    = "queued"
-	granted   = "granted"
-	acquired  = "acquired"
-	expired   = "expired"
-	ackWindow = 5 * time.Minute
+	queued     = "queued"
+	granted    = "granted"
+	acquired   = "acquired"
+	expired    = "expired"
+	ackWindow  = 5 * time.Minute
+	grantBatch = 32
 )
 
 func enqueue(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.AcquireRequest, plan acquirePlan, groupID uint64, appID *uint64, now time.Time, conflicts []claims.Conflict, result *claims.AcquireResult) error {
@@ -123,7 +124,7 @@ func promoteEligible(ctx context.Context, tx *sql.Tx, groupID uint64, now time.T
 		return err
 	}
 	var cursor uint64
-	for {
+	for grants := 0; ; grants++ {
 		var candidate queueCandidate
 		err = tx.QueryRowContext(ctx, `SELECT q.seq, q.ticket_id, q.app_id, q.actor_json, q.environments,
 			DATE_FORMAT(q.requested_expires_at, '%Y-%m-%d %H:%i:%s.%f')
@@ -140,10 +141,18 @@ func promoteEligible(ctx context.Context, tx *sql.Tx, groupID uint64, now time.T
 		if err != nil {
 			return err
 		}
+		if grants == grantBatch {
+			// Commit this batch and leave the group immediately due. Another
+			// writer or the expiry worker can continue after the lock is free.
+			changed.more = true
+			_, err = tx.ExecContext(ctx, `UPDATE queue_schedule SET wake_at = ? WHERE group_id = ?`, at, groupID)
+
+			return err
+		}
 		if err = candidate.grant(ctx, tx, groupID, now); err != nil {
 			return err
 		}
-		*changed = append(*changed, candidate.id)
+		changed.ids = append(changed.ids, candidate.id)
 	}
 
 	// A future wake is needed only while there are waiters or unacknowledged grants.

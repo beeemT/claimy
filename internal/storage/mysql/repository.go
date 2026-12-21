@@ -269,17 +269,25 @@ func (r *Repository) acquireNewRequest(ctx context.Context, actor claims.Actor, 
 	var empty claims.AcquireResult
 	var result claims.AcquireResult
 	replayed := false
-	err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
-		result, replayed = empty, false
+	for more := true; more; {
+		err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
+			result, replayed = empty, false
+			groupID, opTime, err := r.lockGroupAndTime(ctx, tx, request.Scope.Group, changed)
+			// Never let a newcomer jump the unprocessed end of a batch.
+			more = changed.more
+			if err != nil || more {
+				return err
+			}
 
-		return r.acquireInTransaction(ctx, tx, actor, request, plan, &result, &replayed, changed)
-	})
-	if err != nil {
-		if isDuplicateKey(err) {
-			return r.replayAcquireAfterRace(ctx, plan.key, request.PayloadHash)
+			return acquireInTransaction(ctx, tx, actor, request, plan, groupID, opTime, &result, &replayed)
+		})
+		if err != nil {
+			if isDuplicateKey(err) {
+				return r.replayAcquireAfterRace(ctx, plan.key, request.PayloadHash)
+			}
+
+			return empty, operationError(err)
 		}
-
-		return empty, operationError(err)
 	}
 	if replayed {
 		return r.refreshAcquireReplay(ctx, result)
@@ -288,11 +296,7 @@ func (r *Repository) acquireNewRequest(ctx context.Context, actor claims.Actor, 
 	return result, nil
 }
 
-func (r *Repository) acquireInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.AcquireRequest, plan acquirePlan, result *claims.AcquireResult, replayed *bool, changed *ticketChanges) error {
-	groupID, opTime, err := r.lockGroupAndTime(ctx, tx, request.Scope.Group, changed)
-	if err != nil {
-		return err
-	}
+func acquireInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.AcquireRequest, plan acquirePlan, groupID uint64, opTime time.Time, result *claims.AcquireResult, replayed *bool) error {
 	existing, found, err := lookupResultTx(ctx, tx, plan.key)
 	if err != nil {
 		return err

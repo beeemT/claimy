@@ -39,21 +39,24 @@ func (w *ticketWaiters) subscribe(id string) (<-chan struct{}, func()) {
 	}
 }
 
-type ticketChanges []string
+type ticketChanges struct {
+	ids  []string
+	more bool
+}
 
 func (r *Repository) withQueueTransaction(ctx context.Context, fn func(*sql.Tx, *ticketChanges) error) error {
 	var changed ticketChanges
 	err := r.withTransaction(ctx, false, func(tx *sql.Tx) error {
-		changed = changed[:0]
+		changed = ticketChanges{ids: changed.ids[:0]}
 
 		return fn(tx, &changed)
 	})
-	if err != nil || len(changed) == 0 {
+	if err != nil || len(changed.ids) == 0 {
 		return err
 	}
 	r.waiters.mu.Lock()
 	defer r.waiters.mu.Unlock()
-	for _, id := range changed {
+	for _, id := range changed.ids {
 		for ch := range r.waiters.byID[id] {
 			close(ch)
 		}
@@ -211,7 +214,7 @@ func cancelTicket(ctx context.Context, tx *sql.Tx, id string, changed *ticketCha
 	if _, err := tx.ExecContext(ctx, `UPDATE claim_queue SET status = 'cancelled' WHERE ticket_id = ?`, id); err != nil {
 		return err
 	}
-	*changed = append(*changed, id)
+	changed.ids = append(changed.ids, id)
 
 	return nil
 }

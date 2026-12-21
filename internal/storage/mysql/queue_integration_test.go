@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ func TestQueueScenarios(t *testing.T) {
 		setOperationTime(other, now)
 		q.testRace(t, claims.NewService(other))
 	})
+	t.Run("a newcomer cannot skip a second batch of grants", q.testBatch)
 	t.Run("grant and ACK deadlines", q.testDeadlines)
 	t.Run("a busy group does not stall other promotions", q.testSkipLocked)
 	t.Run("parallel app agents bypass a blocked group on expiry", q.testParallel)
@@ -94,6 +96,24 @@ func (q *queueScenario) testParallel(t *testing.T) {
 	for _, id := range ids {
 		q.stored(t, id, "granted")
 	}
+}
+
+func (q *queueScenario) testBatch(t *testing.T) {
+	holder := q.acquired(t, q.holder, queueRequest("batch", "holder", "", claims.Sandbox))
+	var last string
+	for i := range 2*grantBatch + 1 {
+		name := fmt.Sprintf("app-%d", i)
+		last = q.queued(t, q.first, queueRequest("batch", name, name, claims.Sandbox))
+	}
+	mustRelease(q.ctx, t, q.repo, q.holder, holder.ID, "batch-release", "batch-release")
+	q.stored(t, last, "queued")
+	request := queueRequest("batch", "new", fmt.Sprintf("app-%d", 2*grantBatch), claims.Sandbox)
+	request.WaitTimeout = 0
+	got, err := q.service.Acquire(q.ctx, q.second, request)
+	if err != nil || got.Acquired || len(got.Conflicts) != 1 || got.Conflicts[0].OwnerEmail != q.first.Email {
+		t.Fatalf("newcomer beat the last eligible waiter: %+v, %v", got, err)
+	}
+	q.stored(t, last, "granted")
 }
 
 type queueScenario struct {
@@ -241,15 +261,31 @@ func (q *queueScenario) testRace(t *testing.T, other *claims.Service) {
 	next := q.queued(t, q.second, queueRequest("race", "second", "", claims.Sandbox))
 	mustRelease(q.ctx, t, q.repo, q.holder, holder.ID, "race-release", "race-release")
 
-	var cancelled claims.QueueTicket
-	var cancelErr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	barrier, err := q.db.BeginTx(q.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groupID uint64
+	if err = barrier.QueryRowContext(q.ctx, `SELECT id FROM app_groups WHERE canonical_name = 'race' FOR UPDATE`).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	var ack, cancelled claims.QueueTicket
+	var ackErr, cancelErr error
+	var racers sync.WaitGroup
+	racers.Go(func() {
 		cancelled, cancelErr = other.Ticket(q.ctx, q.first, claims.TicketRequest{TicketID: id, Action: "cancel"})
-	}()
-	ack, ackErr := q.service.Ticket(q.ctx, q.first, claims.TicketRequest{TicketID: id, Action: "ack"})
-	<-done
+	})
+	racers.Go(func() {
+		ack, ackErr = q.service.Ticket(q.ctx, q.first, claims.TicketRequest{TicketID: id, Action: "ack"})
+	})
+	err = waitForGroupContenders(q.ctx, barrier)
+	if unlockErr := barrier.Rollback(); unlockErr != nil {
+		t.Error(unlockErr)
+	}
+	racers.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ackErr != nil || cancelErr != nil || ack.Status != cancelled.Status {
 		t.Fatalf("ACK and cancellation diverged: %+v (%v), %+v (%v)", ack, ackErr, cancelled, cancelErr)
 	}
@@ -268,6 +304,25 @@ func (q *queueScenario) testRace(t *testing.T, other *claims.Service) {
 		t.Fatalf("unexpected race outcome: %+v", ack)
 	}
 	q.stored(t, next, "granted")
+}
+
+// The fixture user can see its own sessions without PROCESS privileges.
+func waitForGroupContenders(ctx context.Context, barrier *sql.Tx) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		var waiting int
+		err := barrier.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.processlist
+			WHERE db = DATABASE() AND id <> CONNECTION_ID() AND info LIKE '%app_groups%FOR UPDATE'`).Scan(&waiting)
+		if err != nil || waiting == 2 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("only %d ticket operations reached the group lock: %w", waiting, ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 func (q *queueScenario) testExpiry(t *testing.T) {

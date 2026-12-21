@@ -233,6 +233,7 @@ By default, `acquire` returns immediately.
 Add `--wait 5m` or `--wait 8h` to queue only if another owner blocks the request.
 The server grants the oldest eligible request first, skipping blocked requests.
 A busy group request does not reserve a free app. A request for both environments still needs both at once.
+Under sustained traffic a broad request can time out while narrower requests keep making progress.
 Agents that share an email do not block each other.
 
 The wait starts on the server and ends at grant, not acknowledgement (ACK).
@@ -586,6 +587,22 @@ It selects the MySQL driver.
 Runtime migrations are disabled by default.
 The service prunes retained data daily.
 It closes its database after HTTP shutdown completes.
+
+### Upgrading servers that share a database
+
+Before the first queued request, upgrade **every** writer, including servers that handle Chat.
+Keep wait-enabled traffic off the service until the rollout finishes and old requests have drained.
+Older writers can bypass waiting agents or extend an unacknowledged claim.
+Routing only `/v1/queue` to new servers is not sufficient.
+
+Before rolling back to a version without queues:
+
+1. Stop submitting new wait requests. Leave the new servers running for polling, ACK, cancellation and release.
+2. Let callers finish or cancel. Wait until `SELECT COUNT(*) FROM claim_queue WHERE status IN ('queued','granted')` returns zero.
+3. Stop writes, recheck the count, and back up the database. Roll back the binaries **without** running Goose Down.
+
+Goose Down drops tickets and deletes unacknowledged replay records. Use it only when discarding that history is intentional.
+Reapplying the migration does not restore tickets. To resume an interrupted queue, keep the schema and restore queue-capable servers.
 
 Use environment variables to override configuration, for example:
 

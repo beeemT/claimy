@@ -348,6 +348,8 @@ REST and CI can request a durable ticket instead of a busy result. Google Chat c
 Grant the oldest eligible request automatically. Skip blocked requests without reserving any part of their scope.
 For example, a blocked group request does not prevent acquisition of a free app.
 This favors utilization over strict order. A broad request can time out under sustained contention.
+Grant at most 32 tickets per transaction. Keep a group with more eligible waiters due immediately.
+New acquisitions must process those waiters before competing for the resource.
 
 The server starts `waitTimeout` at enqueue. It limits time to grant only.
 A grant creates an ordinary claim with a five-minute provisional expiry.
