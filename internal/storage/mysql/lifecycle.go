@@ -234,7 +234,7 @@ func (r *Repository) ChangeExpiry(ctx context.Context, actor claims.Actor, reque
 
 	expiresAt := request.ExpiresAt.UTC().Truncate(time.Microsecond)
 	var result claims.MutationResult
-	err = r.withTransaction(ctx, false, func(tx *sql.Tx) error {
+	err = r.withWriteTransaction(ctx, func(tx *sql.Tx) error {
 		return r.changeExpiryInTransaction(ctx, tx, actor, request, key, groupID, expiresAt, &result)
 	})
 	if err != nil {

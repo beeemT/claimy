@@ -287,7 +287,7 @@ Unrelated groups remain independent.
 After acquiring the group lock, read `UTC_TIMESTAMP(6)` once.
 Use that operation time for expiry validation, claim timestamps, and history.
 Use a locking/current read for active claims and their environments in the same transaction.
-InnoDB `SELECT ... FOR UPDATE` reads the current committed rows after waiting, not a stale repeatable-read snapshot.
+Use `READ COMMITTED` for writes to avoid next-key locks blocking inserts in other groups. Read-only queries use `REPEATABLE READ` for a consistent snapshot.
 Do not depend on child-row locks alone.
 
 On a retryable DB failure, retry the whole transaction.

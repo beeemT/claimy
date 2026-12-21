@@ -74,34 +74,51 @@ func (r *Repository) PromoteDue(ctx context.Context) error {
 		return storageError(err)
 	}
 	var failures error
-	for _, id := range ids {
-		err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
-			// A busy group (or another worker) must not stall unrelated grants.
-			var locked uint64
-			err := tx.QueryRowContext(ctx, `SELECT g.id FROM app_groups g JOIN queue_schedule s ON s.group_id = g.id
-				WHERE g.id = ? AND s.wake_at <= UTC_TIMESTAMP(6) FOR UPDATE SKIP LOCKED`, id).Scan(&locked)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
+	// Give each due group one batch per round. Only committed batches with
+	// another eligible waiter get a turn in the next round.
+	for len(ids) > 0 {
+		next := ids[:0]
+		for _, id := range ids {
+			more, err := r.promoteDueBatch(ctx, id)
 			if err != nil {
-				return err
+				failures = errors.Join(failures, operationError(err))
+			} else if more {
+				next = append(next, id)
 			}
-			now, err := r.operationTime(ctx, tx)
-			if err != nil {
-				return err
+			if ctx.Err() != nil {
+				return failures
 			}
-
-			return promoteEligible(ctx, tx, locked, now, changed)
-		})
-		if err != nil {
-			failures = errors.Join(failures, operationError(err))
 		}
-		if ctx.Err() != nil {
-			break
-		}
+		ids = next
 	}
 
 	return failures
+}
+
+func (r *Repository) promoteDueBatch(ctx context.Context, id uint64) (bool, error) {
+	var more bool
+	err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
+		more = false // A retry can skip a group locked by another worker.
+		var locked uint64
+		err := tx.QueryRowContext(ctx, `SELECT g.id FROM app_groups g JOIN queue_schedule s ON s.group_id = g.id
+			WHERE g.id = ? AND s.wake_at <= UTC_TIMESTAMP(6) FOR UPDATE SKIP LOCKED`, id).Scan(&locked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		now, err := r.operationTime(ctx, tx)
+		if err != nil {
+			return err
+		}
+		err = promoteEligible(ctx, tx, locked, now, changed)
+		more = changed.more
+
+		return err
+	})
+
+	return more, err
 }
 
 func promoteAfterRelease(ctx context.Context, tx *sql.Tx, groupID uint64, now time.Time, changed *ticketChanges) error {
@@ -117,7 +134,9 @@ func promoteAfterRelease(ctx context.Context, tx *sql.Tx, groupID uint64, now ti
 // blockers, so the cursor never needs to revisit a skipped request in this pass.
 func promoteEligible(ctx context.Context, tx *sql.Tx, groupID uint64, now time.Time, changed *ticketChanges) error {
 	at := datetimeArg(now)
-	_, err := tx.ExecContext(ctx, `UPDATE claim_queue q LEFT JOIN claims c ON c.id = q.claim_id
+	// Keep every locking scan on (group_id, status, seq). A primary-key
+	// walk for ORDER BY seq also locks interleaved tickets of other groups.
+	_, err := tx.ExecContext(ctx, `UPDATE claim_queue q FORCE INDEX (idx_queue_order) LEFT JOIN claims c ON c.id = q.claim_id
 		SET q.status = 'expired' WHERE q.group_id = ? AND
 		((q.status = 'queued' AND q.wait_until <= ?) OR (q.status = 'granted' AND (c.released_at IS NOT NULL OR c.expires_at <= ?)))`, groupID, at, at)
 	if err != nil {
@@ -128,7 +147,7 @@ func promoteEligible(ctx context.Context, tx *sql.Tx, groupID uint64, now time.T
 		var candidate queueCandidate
 		err = tx.QueryRowContext(ctx, `SELECT q.seq, q.ticket_id, q.app_id, q.actor_json, q.environments,
 			DATE_FORMAT(q.requested_expires_at, '%Y-%m-%d %H:%i:%s.%f')
-			FROM claim_queue q WHERE q.group_id = ? AND q.status = 'queued' AND q.seq > ?
+			FROM claim_queue q FORCE INDEX (idx_queue_order) WHERE q.group_id = ? AND q.status = 'queued' AND q.seq > ?
 			AND NOT EXISTS (SELECT 1 FROM claims c JOIN claim_environments ce ON ce.claim_id = c.id
 				WHERE c.group_id = q.group_id AND c.released_at IS NULL AND c.expires_at > ?
 				AND c.owner_email <> q.actor_json->>'$.Email'
@@ -157,7 +176,7 @@ func promoteEligible(ctx context.Context, tx *sql.Tx, groupID uint64, now time.T
 
 	// A future wake is needed only while there are waiters or unacknowledged grants.
 	_, err = tx.ExecContext(ctx, `UPDATE queue_schedule SET wake_at = LEAST(
-		(SELECT MIN(IF(q.status = 'queued', q.wait_until, c.expires_at)) FROM claim_queue q LEFT JOIN claims c ON c.id = q.claim_id
+		(SELECT MIN(IF(q.status = 'queued', q.wait_until, c.expires_at)) FROM claim_queue q FORCE INDEX (idx_queue_order) LEFT JOIN claims c ON c.id = q.claim_id
 		 WHERE q.group_id = ? AND q.status IN ('queued','granted')),
 		(SELECT MIN(expires_at) FROM claims WHERE group_id = ? AND released_at IS NULL AND expires_at > ?)) WHERE group_id = ?`, groupID, groupID, at, groupID)
 

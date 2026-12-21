@@ -452,9 +452,11 @@ Catalog reads never register or mutate resources.
 Immediate acquisition and busy results return HTTP 200.
 To wait instead of receiving `acquired:false`, include `waitTimeout`, a Go duration string of at least `1us`.
 With `waitTimeout`, a conflict returns HTTP 202 and `{"ticketId":"…","status":"queued"}`.
-Ticket access requires both the original user or GitLab job and the same verified email. Otherwise the server returns 404.
+Ticket access requires both the original user or GitLab job and the same canonical email. Otherwise the server returns 404.
 If the email changes, start a new acquisition with a new request ID. The old ticket cannot be acknowledged with the new email.
 
+The poll duration limits notification waiting, not network or database time. A request timeout does not mean the ticket expired.
+After a lost ACK response, repeat the ACK or the original acquisition with the same request ID and arguments.
 Poll until the ticket leaves `queued`. On `granted`, send the ACK.
 The grant is an ordinary claim with a five-minute provisional expiry. You cannot extend it before ACK.
 ACK sets the default expiry to noon on the next Berlin calendar day, measured from ACK.
@@ -571,6 +573,7 @@ Do not commit local configuration or credentials.
 Use a dedicated MySQL database with InnoDB and enforced `CHECK` constraints.
 Claimy requires MySQL 8.0.16 or later; MariaDB is not supported.
 Later MySQL releases are accepted and do not need to match the integration test's 8.0.42 patch.
+If binary logging is enabled, use `ROW` (the MySQL 8 default) or `MIXED`. Statement-only logging is incompatible with `READ COMMITTED` writes.
 The SQLC connection must use `loc: UTC` and `time_zone: "'+00:00'".
 Runtime startup rejects MariaDB, MySQL versions older than 8.0.16, non-UTC sessions, or an incomplete InnoDB schema.
 
@@ -600,6 +603,7 @@ Before rolling back to a version without queues:
 
 1. Stop submitting new wait requests. Leave the new servers running for polling, ACK, cancellation and release.
 2. Let callers finish or cancel. Wait until `SELECT COUNT(*) FROM claim_queue WHERE status IN ('queued','granted')` returns zero.
+   An ACK can commit before the caller receives the claim ID. Reconcile missing responses while the new servers are still available.
 3. Stop writes, recheck the count, and back up the database. Roll back the binaries **without** running Goose Down.
 
 Goose Down drops tickets and deletes unacknowledged replay records. Use it only when discarding that history is intentional.

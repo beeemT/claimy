@@ -43,9 +43,15 @@ func TestQueueScenarios(t *testing.T) {
 		q.testRace(t, claims.NewService(other))
 	})
 	t.Run("a newcomer cannot skip a second batch of grants", q.testBatch)
+	t.Run("worker drains multiple batches on expiry in one pass", q.testWorkerBatches)
 	t.Run("grant and ACK deadlines", q.testDeadlines)
 	t.Run("a busy group does not stall other promotions", q.testSkipLocked)
+	t.Run("release does not lock interleaved tickets from another group", q.testIndependentRelease)
 	t.Run("parallel app agents bypass a blocked group on expiry", q.testParallel)
+	t.Run("a second replica wakes duplicate polls after one disconnects", func(t *testing.T) {
+		q.testRemoteGrant(t, fixture.NewClient(t))
+	})
+	t.Run("a locked group cannot strand an expired poll", q.testLockedExpiry)
 	t.Run("worker expires waiters and unacknowledged grants", q.testExpiry)
 }
 
@@ -58,7 +64,7 @@ func (q *queueScenario) testParallel(t *testing.T) {
 	q.acquired(t, q.holder, holder)
 	q.acquired(t, q.holder, queueRequest("parallel", "prod", "", claims.Prod))
 	group := q.queued(t, q.first, queueRequest("parallel", "both", "", claims.Sandbox, claims.Prod))
-	start := make(chan struct{})
+	barrier := q.lockGroup(t, "parallel")
 	type attempt struct {
 		result claims.AcquireResult
 		err    error
@@ -66,14 +72,16 @@ func (q *queueScenario) testParallel(t *testing.T) {
 	done := make(chan attempt, n)
 	for i := range n {
 		go func() {
-			<-start
 			name := fmt.Sprintf("agent-%d", i)
 			actor := testActor(name+"@example.test", name, claims.REST, "", "")
 			result, err := q.service.Acquire(q.ctx, actor, queueRequest("parallel", name, name, claims.Sandbox))
 			done <- attempt{result, err}
 		}()
 	}
-	close(start)
+	err := waitForGroupContenders(q.ctx, barrier, "%INSERT INTO app_groups%", n)
+	if unlockErr := barrier.Rollback(); unlockErr != nil {
+		t.Error(unlockErr)
+	}
 	var ids []string
 	for range n {
 		got := <-done
@@ -83,6 +91,9 @@ func (q *queueScenario) testParallel(t *testing.T) {
 			continue
 		}
 		ids = append(ids, got.result.Ticket.TicketID)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	setOperationTime(q.repo, q.now)
 	// A new acquire hits the expiry boundary before the background worker.
@@ -118,6 +129,27 @@ func (q *queueScenario) testBatch(t *testing.T) {
 		t.Fatalf("newcomer beat the last eligible waiter: %+v, %v", got, err)
 	}
 	q.stored(t, last, "granted")
+}
+
+func (q *queueScenario) testWorkerBatches(t *testing.T) {
+	const n = 2*grantBatch + 1
+	setOperationTime(q.repo, q.now.Add(-time.Minute))
+	holder := queueRequest("worker-batches", "holder", "", claims.Sandbox)
+	holder.ExpiresAt = &q.now
+	q.acquired(t, q.holder, holder)
+	for i := range n {
+		name := fmt.Sprintf("app-%d", i)
+		q.queued(t, q.first, queueRequest("worker-batches", name, name, claims.Sandbox))
+	}
+
+	setOperationTime(q.repo, q.now)
+	if err := q.repo.PromoteDue(q.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(t, q.db, `SELECT COUNT(DISTINCT q.claim_id) FROM claim_queue q JOIN app_groups g ON g.id = q.group_id
+		WHERE g.canonical_name = 'worker-batches' AND q.status = 'granted'`); got != n {
+		t.Fatalf("one worker pass granted %d distinct claims, want %d", got, n)
+	}
 }
 
 type queueScenario struct {
@@ -265,14 +297,7 @@ func (q *queueScenario) testRace(t *testing.T, other *claims.Service) {
 	next := q.queued(t, q.second, queueRequest("race", "second", "", claims.Sandbox))
 	mustRelease(q.ctx, t, q.repo, q.holder, holder.ID, "race-release", "race-release")
 
-	barrier, err := q.db.BeginTx(q.ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var groupID uint64
-	if err = barrier.QueryRowContext(q.ctx, `SELECT id FROM app_groups WHERE canonical_name = 'race' FOR UPDATE`).Scan(&groupID); err != nil {
-		t.Fatal(err)
-	}
+	barrier := q.lockGroup(t, "race")
 	var ack, cancelled claims.QueueTicket
 	var ackErr, cancelErr error
 	var racers sync.WaitGroup
@@ -282,7 +307,7 @@ func (q *queueScenario) testRace(t *testing.T, other *claims.Service) {
 	racers.Go(func() {
 		ack, ackErr = q.service.Ticket(q.ctx, q.first, claims.TicketRequest{TicketID: id, Action: "ack"})
 	})
-	err = waitForGroupContenders(q.ctx, barrier)
+	err := waitForGroupContenders(q.ctx, barrier, "%app_groups%FOR UPDATE", 2)
 	if unlockErr := barrier.Rollback(); unlockErr != nil {
 		t.Error(unlockErr)
 	}
@@ -310,15 +335,32 @@ func (q *queueScenario) testRace(t *testing.T, other *claims.Service) {
 	q.stored(t, next, "granted")
 }
 
+func (q *queueScenario) lockGroup(t *testing.T, name string) *sql.Tx {
+	t.Helper()
+	tx, err := q.db.BeginTx(q.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id uint64
+	if err = tx.QueryRowContext(q.ctx, `SELECT id FROM app_groups WHERE canonical_name = ? FOR UPDATE`, name).Scan(&id); err != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			t.Error(rollbackErr)
+		}
+		t.Fatal(err)
+	}
+
+	return tx
+}
+
 // The fixture user can see its own sessions without PROCESS privileges.
-func waitForGroupContenders(ctx context.Context, barrier *sql.Tx) error {
+func waitForGroupContenders(ctx context.Context, barrier *sql.Tx, statement string, want int) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	for {
 		var waiting int
 		err := barrier.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.processlist
-			WHERE db = DATABASE() AND id <> CONNECTION_ID() AND info LIKE '%app_groups%FOR UPDATE'`).Scan(&waiting)
-		if err != nil || waiting == 2 {
+			WHERE db = DATABASE() AND id <> CONNECTION_ID() AND info LIKE ?`, statement).Scan(&waiting)
+		if err != nil || waiting == want {
 			return err
 		}
 		select {

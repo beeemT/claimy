@@ -172,7 +172,10 @@ waiters or extend grants without acknowledgement. Before rolling back to
 an older server, stop new waits and let existing callers finish or cancel.
 Confirm `SELECT COUNT(*) FROM claim_queue WHERE status IN ('queued','granted')`
 returns zero with writes stopped. Back up the database and keep the migrated
-schema. Goose Down discards tickets and unacknowledged replay records.
+schema. A zero count does not prove that clients received their ACK responses.
+Recover missing claim IDs by replaying the original requests on a queue-capable
+server before rolling back. Goose Down discards tickets and unacknowledged
+replay records.
 
 The migration Job runs as a Helm `pre-install,pre-upgrade` hook using the same
 runtime settings, environment, and Secret as the server. A pre-install hook

@@ -74,6 +74,114 @@ func TestAcquireResumesAfterLostEnqueuePollAndAckResponses(t *testing.T) {
 	}
 }
 
+type lostWaitResponse struct {
+	name, path string
+	status     int
+	body       string
+	shortRead  bool
+}
+
+func TestAcquireReplaysIncompleteWaitResponses(t *testing.T) {
+	const enqueue, ack = "/v1/claims/acquire", ticketPath + "/ack"
+	for _, tc := range []lostWaitResponse{
+		{"truncated enqueue JSON", enqueue, http.StatusAccepted, `{"ticketId":"111`, false},
+		{"missing enqueue body and content type", enqueue, http.StatusAccepted, "", false},
+		{"overloaded gateway", ticketPath, http.StatusServiceUnavailable, "overloaded", false},
+		{"rate limited", ticketPath, http.StatusTooManyRequests, "", false},
+		{"short ACK read", ack, http.StatusOK, `{"ticketId":`, true},
+		{"truncated ACK JSON", ack, http.StatusOK, `{"ticketId":"` + testTicketID + `","status":"acquired"`, false},
+		{"empty ACK JSON", ack, http.StatusOK, "", false},
+		{"malformed server error after ACK", ack, http.StatusInternalServerError, "gateway error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var attempts atomic.Int32
+			api := testAPI(t, tc.handler(t, &attempts))
+			result, err := api.Acquire(t.Context(), waitingAcquire())
+			if err != nil || !result.Acquired || result.Claim == nil || !result.Claim.ActiveNow || attempts.Load() != 2 {
+				t.Fatalf("acquire = %+v, %v; attempts = %d", result, err, attempts.Load())
+			}
+		})
+	}
+}
+
+func (lost lostWaitResponse) handler(t *testing.T, attempts *atomic.Int32) http.HandlerFunc {
+	const enqueue = "/v1/claims/acquire"
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == enqueue {
+			var req AcquireRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RequestId != "same-key" {
+				t.Errorf("unexpected acquire request: %+v (%v)", req, err)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == lost.path && attempts.Add(1) == 1 {
+			if lost.path == enqueue && lost.body == "" {
+				w.Header().Del("Content-Type")
+			}
+			if lost.shortRead {
+				w.Header().Set("Content-Length", "100")
+			}
+			w.WriteHeader(lost.status)
+			writeResponse(t, w, []byte(lost.body))
+
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + enqueue:
+			w.WriteHeader(http.StatusAccepted)
+			writeResponse(t, w, []byte(queuedBody))
+		case "GET " + ticketPath:
+			writeResponse(t, w, []byte(grantedBody))
+		case "POST " + ticketPath + "/ack":
+			writeResponse(t, w, []byte(acquiredBody))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}
+}
+
+func TestAcquireDoesNotReplayPermanentOrNonWaitingFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		wait   bool
+		status int
+		body   string
+	}{
+		{"invalid ticket ID", true, http.StatusAccepted, `{"ticketId":"invalid","status":"queued"}`},
+		{"malformed JSON", true, http.StatusAccepted, `{"ticketId":!}`},
+		{"truncated unauthorized response", true, http.StatusUnauthorized, `{"error":`},
+		{"no wait", false, http.StatusOK, `{"acquired":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			api := testAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) > 1 {
+					w.WriteHeader(http.StatusBadRequest)
+
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if tc.status == http.StatusUnauthorized {
+					w.Header().Set("Content-Length", "100")
+				}
+				w.WriteHeader(tc.status)
+				writeResponse(t, w, []byte(tc.body))
+			})
+			req := waitingAcquire()
+			if !tc.wait {
+				req.WaitTimeout = nil
+			}
+			result, err := api.Acquire(t.Context(), req)
+			if err == nil || result != nil || attempts.Load() != 1 {
+				t.Fatalf("acquire = %+v, %v; attempts = %d", result, err, attempts.Load())
+			}
+		})
+	}
+}
+
 func TestAcquireCancellationDeletesKnownTicket(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

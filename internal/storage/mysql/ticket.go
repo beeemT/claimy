@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,11 +18,13 @@ type ticketWaiters struct {
 	byID map[string]map[chan struct{}]struct{}
 }
 
-func (w *ticketWaiters) subscribe(id string) (<-chan struct{}, func()) {
+func (r *Repository) subscribe(id string) (<-chan struct{}, func()) {
+	w := &r.waiters
 	ch := make(chan struct{})
 	w.mu.Lock()
 	if w.byID == nil {
 		w.byID = make(map[string]map[chan struct{}]struct{})
+		go r.watchTickets()
 	}
 	if w.byID[id] == nil {
 		w.byID[id] = make(map[chan struct{}]struct{})
@@ -39,6 +42,57 @@ func (w *ticketWaiters) subscribe(id string) (<-chan struct{}, func()) {
 	}
 }
 
+// One watcher per active replica, not one database round trip per caller.
+// The nil map marks a stopped watcher. A new subscription restarts it.
+func (r *Repository) watchTickets() {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	w := &r.waiters
+	var ids []string
+	for range ticker.C {
+		w.mu.Lock()
+		if len(w.byID) == 0 {
+			w.byID = nil
+			w.mu.Unlock()
+
+			return
+		}
+		ids = ids[:0]
+		for id := range w.byID {
+			ids = append(ids, id)
+		}
+		w.mu.Unlock()
+
+		// A failed hint read can be retried next tick. Each poll also
+		// re-reads the authenticated snapshot at its own deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		for batch := range slices.Chunk(ids, 256) {
+			params, args := inParameters(batch)
+			var ready []string
+			if err := r.client.Select(ctx, &ready, `SELECT ticket_id FROM claim_queue
+				WHERE ticket_id IN (`+params+`) AND status <> 'queued'`, args...); err != nil {
+				break
+			}
+			w.notify(ready)
+		}
+		cancel()
+	}
+}
+
+func (w *ticketWaiters) notify(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, id := range ids {
+		for ch := range w.byID[id] {
+			close(ch)
+		}
+		delete(w.byID, id)
+	}
+}
+
 type ticketChanges struct {
 	ids  []string
 	more bool
@@ -46,24 +100,16 @@ type ticketChanges struct {
 
 func (r *Repository) withQueueTransaction(ctx context.Context, fn func(*sql.Tx, *ticketChanges) error) error {
 	var changed ticketChanges
-	err := r.withTransaction(ctx, false, func(tx *sql.Tx) error {
+	err := r.withWriteTransaction(ctx, func(tx *sql.Tx) error {
 		changed = ticketChanges{ids: changed.ids[:0]}
 
 		return fn(tx, &changed)
 	})
-	if err != nil || len(changed.ids) == 0 {
-		return err
-	}
-	r.waiters.mu.Lock()
-	defer r.waiters.mu.Unlock()
-	for _, id := range changed.ids {
-		for ch := range r.waiters.byID[id] {
-			close(ch)
-		}
-		delete(r.waiters.byID, id)
+	if err == nil {
+		r.waiters.notify(changed.ids)
 	}
 
-	return nil
+	return err
 }
 
 // Ticket never holds a database connection while waiting for a grant.
@@ -79,23 +125,21 @@ func (r *Repository) Ticket(ctx context.Context, actor claims.Actor, req claims.
 		return ticket, err
 	}
 	until := time.Now().Add(req.Wait)
-	ch, unsubscribe := r.waiters.subscribe(req.TicketID)
+	ch, unsubscribe := r.subscribe(req.TicketID)
 	defer unsubscribe()
-	for {
-		ticket, left, err := r.readTicket(ctx, req, actor.Email)
-		if err != nil || ticket.Status != queued || !time.Now().Before(until) {
-			return ticket, err
-		}
-		select {
-		case <-ctx.Done():
-			return claims.QueueTicket{}, ctx.Err()
-		case <-ch:
-			ticket, _, err = r.readTicket(ctx, req, actor.Email)
-
-			return ticket, err
-		case <-time.After(min(left, time.Until(until), 2*time.Second)):
-		}
+	ticket, left, err := r.readTicket(ctx, req, actor.Email)
+	if err != nil || ticket.Status != queued || !time.Now().Before(until) {
+		return ticket, err
 	}
+	select {
+	case <-ctx.Done():
+		return claims.QueueTicket{}, ctx.Err()
+	case <-ch:
+	case <-time.After(min(left, time.Until(until))):
+	}
+	ticket, _, err = r.readTicket(ctx, req, actor.Email)
+
+	return ticket, err
 }
 
 type ticketSnapshot struct {
@@ -136,7 +180,11 @@ func (r *Repository) readTicket(ctx context.Context, req claims.TicketRequest, e
 	// Serialize apparent expiry with it before returning a terminal result.
 	if (row.Status == queued && row.Remaining <= 0) || (row.Status == granted && !row.Active) {
 		err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
-			now, err := r.lockExistingGroupAndTime(ctx, tx, row.GroupID)
+			// A stuck writer must not tie up the poller's connection until
+			// MySQL's lock timeout. Fail retryably, never guess expiry.
+			lockCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			now, err := r.lockExistingGroupAndTime(lockCtx, tx, row.GroupID)
 			if err != nil {
 				return err
 			}

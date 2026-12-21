@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,9 +37,9 @@ func acquireClaim(ctx context.Context, generated *ClientWithResponses, request A
 		return nil, errors.New("waitTimeout must be a duration of at least 1us")
 	}
 
-	return waitRequest(ctx, func() (*AcquireClaimResponse, error) {
-		return generated.AcquireClaimWithResponse(ctx, request)
-	})
+	return waitRequest(ctx, func() (*http.Response, error) {
+		return generated.AcquireClaim(ctx, request)
+	}, ParseAcquireClaimResponse)
 }
 
 func (a *API) waitForTicket(ctx context.Context, id uuid.UUID) (*AcquireResponse, error) {
@@ -68,9 +69,9 @@ func (a *API) waitForTicket(ctx context.Context, id uuid.UUID) (*AcquireResponse
 }
 
 func (a *API) pollTicket(ctx context.Context, id uuid.UUID, params *GetTicketParams) (*QueueTicket, error) {
-	response, err := waitRequest(ctx, func() (*GetTicketResponse, error) {
-		return a.client.GetTicketWithResponse(ctx, id, params)
-	})
+	response, err := waitRequest(ctx, func() (*http.Response, error) {
+		return a.client.GetTicket(ctx, id, params)
+	}, ParseGetTicketResponse)
 	if err != nil {
 		return nil, requestFailure(getTicket, err)
 	}
@@ -79,9 +80,9 @@ func (a *API) pollTicket(ctx context.Context, id uuid.UUID, params *GetTicketPar
 }
 
 func (a *API) ackTicket(ctx context.Context, id uuid.UUID) (*QueueTicket, error) {
-	response, err := waitRequest(ctx, func() (*AckTicketResponse, error) {
-		return a.client.AckTicketWithResponse(ctx, id)
-	})
+	response, err := waitRequest(ctx, func() (*http.Response, error) {
+		return a.client.AckTicket(ctx, id)
+	}, ParseAckTicketResponse)
 	if err != nil {
 		return nil, requestFailure("ack ticket", err)
 	}
@@ -132,36 +133,62 @@ func readTicket(operation string, id uuid.UUID, response *http.Response, body []
 }
 
 // Wait operations are idempotent by request or ticket ID, even if a response was lost.
-func waitRequest[T interface{ StatusCode() int }](ctx context.Context, send func() (T, error)) (T, error) {
+func waitRequest[T any](ctx context.Context, send func() (*http.Response, error), parse func(*http.Response) (*T, error)) (*T, error) {
 	for delay := 250 * time.Millisecond; ; delay *= 2 {
 		if err := ctx.Err(); err != nil {
-			var zero T
-
-			return zero, err
+			return nil, err
 		}
-		response, err := send()
-		if delay > 4*time.Second || !transientFailure(response, err) {
+		// Generated parsers close the body but discard the status on read or JSON errors.
+		raw, err := send()
+		var response *T
+		if err == nil {
+			response, err = parse(raw)
+		}
+		if delay > 4*time.Second || !transientFailure(raw, response, err) {
 			return response, err
 		}
 		select {
 		case <-ctx.Done():
-			return response, ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(delay):
 		}
 	}
 }
 
-func transientFailure(response interface{ StatusCode() int }, err error) bool {
-	if err != nil {
-		var network *net.OpError
-		var timeout net.Error
-
-		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network) || (errors.As(err, &timeout) && timeout.Timeout())
+func transientFailure(raw *http.Response, response any, err error) bool {
+	if raw != nil {
+		switch raw.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		case http.StatusOK, http.StatusAccepted:
+			if err == nil {
+				return emptyWaitBody(response)
+			}
+			// Unmarshal reports a cleanly framed but truncated document as a syntax error.
+			var syntax *json.SyntaxError
+			if errors.As(err, &syntax) {
+				return syntax.Error() == "unexpected end of JSON input"
+			}
+		default:
+			return false
+		}
 	}
-	switch response.StatusCode() {
-	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
-		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
+	var network *net.OpError
+	var timeout net.Error
+
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network) || (errors.As(err, &timeout) && timeout.Timeout())
+}
+
+// Without a JSON content type the parser can succeed even on an empty body.
+func emptyWaitBody(response any) bool {
+	switch r := response.(type) {
+	case *AcquireClaimResponse:
+		return len(r.Body) == 0
+	case *GetTicketResponse:
+		return len(r.Body) == 0
+	case *AckTicketResponse:
+		return len(r.Body) == 0
 	default:
 		return false
 	}

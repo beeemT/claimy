@@ -518,8 +518,11 @@ func rollbackRead(tx sqlc.Tx) error {
 	return tx.Rollback()
 }
 
-func (r *Repository) withTransaction(ctx context.Context, readOnly bool, fn func(*sql.Tx) error) error {
-	options := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: readOnly}
+// The permanent group row serializes writers, including registration of new
+// apps. READ COMMITTED avoids next-key locks on unrelated groups' inserts.
+// Read-only queries still use a consistent snapshot in beginRead.
+func (r *Repository) withWriteTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	for attempt := 0; attempt < maxTransactionAttempts; attempt++ {
 		tx, raw, err := startTransaction(ctx, r.client, options)
 		if err != nil {
@@ -664,10 +667,12 @@ func registerApp(ctx context.Context, tx *sql.Tx, groupID uint64, name string, c
 }
 
 func findConflicts(ctx context.Context, tx *sql.Tx, groupID uint64, appID *uint64, environments []claims.Environment, owner string, at time.Time) (result []claims.Conflict, err error) {
-	envPlaceholders, envArgs := environmentParameters(environments)
-	query := `SELECT c.id, g.canonical_name, COALESCE(a.canonical_name, ''), c.owner_email, c.source,
+	envPlaceholders, envArgs := inParameters(environments)
+	// Drive the locking join from this group's live claims. Starting with
+	// the environment table can lock other groups before filtering them.
+	query := `SELECT STRAIGHT_JOIN c.id, g.canonical_name, COALESCE(a.canonical_name, ''), c.owner_email, c.source,
 		DATE_FORMAT(c.expires_at, '%Y-%m-%d %H:%i:%s.%f'), ce.environment
-		FROM claims c
+		FROM claims c FORCE INDEX (idx_claims_group_active_expiry)
 		JOIN app_groups g ON g.id = c.group_id
 		LEFT JOIN apps a ON a.id = c.app_id AND a.group_id = c.group_id
 		JOIN claim_environments ce ON ce.claim_id = c.id
@@ -749,15 +754,13 @@ func lookupResultTx(ctx context.Context, tx *sql.Tx, key resultKey) (savedResult
 	return result, err == nil, err
 }
 
-func environmentParameters(environments []claims.Environment) (string, []any) {
-	placeholders := make([]string, len(environments))
-	args := make([]any, len(environments))
-	for i, environment := range environments {
-		placeholders[i] = "?"
-		args[i] = environment
+func inParameters[T ~string](values []T) (string, []any) {
+	args := make([]any, len(values))
+	for i, value := range values {
+		args[i] = value
 	}
 
-	return strings.Join(placeholders, ","), args
+	return strings.TrimSuffix(strings.Repeat("?,", len(values)), ","), args
 }
 
 func canonicalEnvironments(environments []claims.Environment) ([]claims.Environment, error) {
