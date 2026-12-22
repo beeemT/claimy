@@ -51,6 +51,16 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 	if err != nil {
 		return AcquireResult{}, err
 	}
+	if request.WaitTimeout != 0 && request.WaitTimeout < time.Microsecond {
+		return AcquireResult{}, invalid("waitTimeout must be at least one microsecond")
+	}
+	wait := request.WaitTimeout.Truncate(time.Microsecond)
+	var waitOwner string
+	if wait > 0 {
+		// Deferred ownership depends on the email used for conflict checks.
+		// Leave existing immediate-acquire hashes unchanged.
+		waitOwner = canonical.Email
+	}
 
 	var expiry *time.Time
 	expiryMode := "default"
@@ -71,12 +81,16 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 		Environments []Environment `json:"environments"`
 		ExpiryMode   string        `json:"expiryMode"`
 		ExpiresAt    string        `json:"expiresAt,omitempty"`
+		WaitTimeout  time.Duration `json:"waitTimeout,omitempty"`
+		WaitOwner    string        `json:"waitOwner,omitempty"`
 	}{
 		Operation:    "acquire/v1",
 		Scope:        Scope{Group: group, App: app},
 		Environments: environments,
 		ExpiryMode:   expiryMode,
 		ExpiresAt:    expiryHash,
+		WaitTimeout:  wait,
+		WaitOwner:    waitOwner,
 	})
 	if err != nil {
 		return AcquireResult{}, err
@@ -86,9 +100,40 @@ func (s *Service) Acquire(ctx context.Context, actor Actor, request AcquireReque
 		Scope:        Scope{Group: group, App: app},
 		Environments: environments,
 		ExpiresAt:    expiry,
+		WaitTimeout:  wait,
 		RequestID:    requestID,
 		MutationMeta: MutationMeta{Principal: principal, PayloadHash: payloadHash},
 	})
+}
+
+// Ticket reads, acknowledges or cancels an authenticated caller's queue ticket.
+func (s *Service) Ticket(ctx context.Context, actor Actor, request TicketRequest) (QueueTicket, error) {
+	if err := s.requireStore(); err != nil {
+		return QueueTicket{}, err
+	}
+	canonical, principal, err := canonicalMutationActor(actor)
+	if err != nil {
+		return QueueTicket{}, err
+	}
+	id, err := canonicalClaimID(request.TicketID)
+	if err != nil {
+		return QueueTicket{}, invalid("ticketId must be a UUID")
+	}
+	switch request.Action {
+	case "get":
+		if request.Wait < 0 || request.Wait > 20*time.Second {
+			return QueueTicket{}, invalid("wait must be between 0 and 20s")
+		}
+	case "ack", "cancel":
+		if request.Wait != 0 {
+			return QueueTicket{}, invalid("only ticket reads can wait")
+		}
+	default:
+		return QueueTicket{}, invalid("unknown ticket action")
+	}
+	request.TicketID, request.Principal = id, principal
+
+	return s.store.Ticket(ctx, canonical, request)
 }
 
 // Query canonicalizes read filters without registering unknown resources.

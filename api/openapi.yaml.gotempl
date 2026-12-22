@@ -32,7 +32,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
     NotFound:
-      description: Claim or catalog identity does not exist.
+      description: Claim or catalog identity does not exist, or the ticket is not visible to this caller.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -42,7 +42,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
     ConflictResponse:
-      description: Revision conflict or request ID reused with another payload.
+      description: Revision conflict, request ID reused with another payload, or ticket not yet granted.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}

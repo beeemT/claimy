@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/beeemT/claimy/pkg/client"
 )
@@ -17,6 +18,7 @@ func runAcquire(ctx context.Context, global globalOptions, args []string, stdout
 	app := flags.String("app", "", "application name")
 	environments := flags.String("environments", "", "comma-separated sandbox,prod or both (required)")
 	expiresAt := flags.String("expires-at", "", "optional expiry time in RFC3339 format")
+	wait := flags.String("wait", "", "queue if busy for up to this `duration` (e.g. 10m, minimum 1us)")
 	requestID := flags.String("request-id", "", "caller-provided idempotency key (required)")
 	output := flags.String("output", outputJSON, "output format: json or id")
 
@@ -63,18 +65,37 @@ func runAcquire(ctx context.Context, global globalOptions, args []string, stdout
 		ExpiresAt:    parsedExpiry,
 		RequestId:    *requestID,
 	}
+	if flagWasSet(flags, "wait") {
+		if duration, err := time.ParseDuration(*wait); err != nil || duration < time.Microsecond {
+			return reportInputError(stderr, errors.New("--wait must be a duration of at least 1us"))
+		}
+		request.WaitTimeout = wait
+		global.waiting = true
+	}
 
 	return perform(ctx, global, stderr, func(requestContext context.Context, api *client.API) (int, error) {
 		response, err := api.Acquire(requestContext, request)
-		if err != nil {
-			return 2, err
-		}
 
-		return acquireResult(response, *output, stdout)
+		return acquireResult(response, err, *output, stdout)
 	})
 }
 
-func acquireResult(response *client.AcquireResponse, output string, stdout io.Writer) (int, error) {
+func acquireFailure(err error, output string, stdout io.Writer) (int, error) {
+	var waitErr *client.WaitError
+	if !errors.As(err, &waitErr) {
+		return 2, err
+	}
+	if output == outputJSON {
+		return 1, writeJSON(stdout, waitErr.Ticket)
+	}
+
+	return 1, nil
+}
+
+func acquireResult(response *client.AcquireResponse, err error, output string, stdout io.Writer) (int, error) {
+	if err != nil {
+		return acquireFailure(err, output, stdout)
+	}
 	if response == nil {
 		return 2, errors.New("server returned an empty acquire response")
 	}

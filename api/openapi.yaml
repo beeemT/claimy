@@ -48,9 +48,80 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AcquireResponse'
+        '202':
+          description: Queued. Replaying the request before acknowledgement returns the original queued ticket. Read the ticket for its current status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueTicket'
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictResponse'}
+        '500': {$ref: '#/components/responses/ServerError'}
+  /v1/queue/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getTicket
+      parameters:
+        - in: query
+          name: wait
+          description: Wait while queued for up to this Go duration, from 0 to 20s inclusive.
+          schema: {type: string, minLength: 1, default: '0s'}
+      responses:
+        '200':
+          description: Current ticket status, which may still be queued when the poll ends.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueTicket'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictResponse'}
+        '500': {$ref: '#/components/responses/ServerError'}
+    delete:
+      operationId: cancelTicket
+      description: Cancel a queued or granted ticket. Repeated calls return the terminal status and never release an acknowledged claim.
+      responses:
+        '200':
+          description: Ticket after cancellation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueTicket'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictResponse'}
+        '500': {$ref: '#/components/responses/ServerError'}
+  /v1/queue/{id}/ack:
+    post:
+      operationId: ackTicket
+      description: Acknowledge a grant within five minutes. Repeated calls return the terminal status. A still-queued ticket returns 409.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Acquired, cancelled, or expired ticket.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueTicket'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/ConflictResponse'}
         '500': {$ref: '#/components/responses/ServerError'}
   /v1/claims/query:
@@ -218,7 +289,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
     NotFound:
-      description: Claim or catalog identity does not exist.
+      description: Claim or catalog identity does not exist, or the ticket is not visible to this caller.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -228,7 +299,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
     ConflictResponse:
-      description: Revision conflict or request ID reused with another payload.
+      description: Revision conflict, request ID reused with another payload, or ticket not yet granted.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -338,6 +409,10 @@ components:
           items: {$ref: '#/components/schemas/Environment'}
         expiresAt: {type: string, format: date-time}
         requestId: {type: string, minLength: 1, maxLength: 128}
+        waitTimeout:
+          type: string
+          minLength: 1
+          description: How long to queue if busy, as a Go duration of at least 1us. Omit to return busy immediately.
     AcquireResponse:
       type: object
       additionalProperties: false
@@ -348,6 +423,17 @@ components:
         conflicts:
           type: array
           items: {$ref: '#/components/schemas/Conflict'}
+    QueueTicket:
+      type: object
+      additionalProperties: false
+      required: [ticketId, status]
+      properties:
+        ticketId: {type: string, format: uuid}
+        status:
+          type: string
+          pattern: '^(queued|granted|acquired|cancelled|expired)$'
+          description: A granted ticket requires acknowledgement. Only acquired includes a claim. Check claim.activeNow before starting work.
+        claim: {$ref: '#/components/schemas/Claim'}
     QueryRequest:
       type: object
       additionalProperties: false

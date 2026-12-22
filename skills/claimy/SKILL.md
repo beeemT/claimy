@@ -14,6 +14,7 @@ Omit `--app` for a whole-group claim.
 Use `sandbox` or `prod` deliberately.
 Use `both` only when the work needs both environments.
 A claim does not grant permission.
+Agents that share an email can hold overlapping claims. Do not rely on Claimy to separate their work.
 
 Use the CLI's existing login, `CLAIMY_ID_TOKEN`, or an explicit token file.
 Browser login is user setup.
@@ -47,14 +48,23 @@ Replace uppercase placeholders in each command with the selected values.
      --request-id UNIQUE_ACQUIRE_REQUEST_ID --output id
    ```
 
+   If authorized to wait, add `--wait 5m` or `--wait 8h` to `acquire` instead of repeatedly trying new IDs.
+   The duration limits time to grant, not claim lifetime.
+   The CLI polls and acknowledges the grant automatically.
+   Never start work from a queue ticket, provisional grant, or query result.
+   Ctrl+C attempts cancellation. It does not release an acknowledged claim.
+   After a disconnect, resume with the same identity, request ID and arguments.
+   An explicit expiry also limits the wait. Default expiry uses the acknowledgement date.
+
    Exit `0` means the claim is acquired and active.
    The output is the exact claim ID.
    Retain that ID for cleanup.
-   Exit `1` means busy or an inactive successful replay.
+   Exit `1` means busy, an inactive replay, or an expired or cancelled ticket.
    Exit `2` means an input, authentication, transport, storage, or response error.
-   Stop before environment mutation on exit `1` or `2`.
+   Stop before environment mutation unless the command exits `0` with an active claim ID.
 
 3. Perform only the authorized work.
+   After a wait, make sure the authorization still applies.
    Do not clear or extend another owner's claim without explicit approval.
 
 4. Release the exact acquired claim during cleanup.

@@ -284,8 +284,9 @@ func signAPIIntegrationToken(t *testing.T, key *rsa.PrivateKey, tokenClaims map[
 }
 
 type apiHTTPResponse struct {
-	status int
-	body   []byte
+	status       int
+	body         []byte
+	cacheControl string
 }
 
 func (s *apiIntegrationServer) request(t *testing.T, method, path, token string, body any) apiHTTPResponse {
@@ -321,7 +322,7 @@ func (s *apiIntegrationServer) request(t *testing.T, method, path, token string,
 		t.Fatalf("close %s response body: %v", path, closeErr)
 	}
 
-	return apiHTTPResponse{status: response.StatusCode, body: encoded}
+	return apiHTTPResponse{status: response.StatusCode, body: encoded, cacheControl: response.Header.Get("Cache-Control")}
 }
 
 func decodeAPIResponse[T any](t *testing.T, response apiHTTPResponse) T {
@@ -383,6 +384,8 @@ type apiWriteCounts struct {
 	environments int64
 	versions     int64
 	results      int64
+	tickets      int64
+	schedules    int64
 }
 
 func apiCounts(t *testing.T, fixture *support.Fixture) apiWriteCounts {
@@ -395,6 +398,8 @@ func apiCounts(t *testing.T, fixture *support.Fixture) apiWriteCounts {
 		environments: apiTableCount(t, fixture, "claim_environments"),
 		versions:     apiTableCount(t, fixture, "claim_versions"),
 		results:      apiTableCount(t, fixture, "request_results"),
+		tickets:      apiTableCount(t, fixture, "claim_queue"),
+		schedules:    apiTableCount(t, fixture, "queue_schedule"),
 	}
 }
 
@@ -748,6 +753,130 @@ func TestRESTQueryRequiresGroupAndExpiryRevisionRange(t *testing.T) {
 	}
 }
 
+func TestQueueHTTPGrantRequiresAcknowledgement(t *testing.T) {
+	fixture := support.NewFixture(t)
+	verifier, key, _ := newAPIIntegrationVerifier(t)
+	server := newAPIIntegrationServer(t, fixture, verifier)
+	owner := apiIntegrationManualToken(t, key, "owner@example.test", "owner")
+	waiter := apiIntegrationManualToken(t, key, "waiter@example.test", "waiter")
+	renamed := apiIntegrationManualToken(t, key, "renamed@example.test", "waiter")
+	request := map[string]any{
+		"group": "queue", "environments": []string{"sandbox"}, "requestId": "owner", "waitTimeout": "1m",
+	}
+	blocker := acquireAPIClaim(t, server, owner, request)
+	request["requestId"] = "waiter"
+	const acquire = "/v1/claims/acquire"
+	queued := server.request(t, http.MethodPost, acquire, waiter, request)
+	ticket := decodeAPIResponse[client.QueueTicket](t, queued)
+	if queued.status != http.StatusAccepted || queued.cacheControl != "no-store" || ticket.Status != "queued" || ticket.Claim != nil {
+		t.Fatalf("queued response = %d %q %s", queued.status, queued.cacheControl, queued.body)
+	}
+	path := "/v1/queue/" + ticket.TicketId.String()
+	assertAPIError(t, server.request(t, http.MethodGet, path, "", nil), http.StatusUnauthorized, client.ErrorDetailCodeUnauthenticated)
+	assertAPIError(t, server.request(t, http.MethodGet, path, owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", waiter, nil), http.StatusConflict, client.ErrorDetailCodeConflict)
+	assertAPIError(t, server.request(t, http.MethodDelete, path, owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodGet, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodDelete, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+
+	released := server.request(t, http.MethodPost, "/v1/claims/"+blocker.ID+"/release", owner, map[string]string{"requestId": "release"})
+	if released.status != http.StatusOK {
+		t.Fatalf("release = %d %s", released.status, released.body)
+	}
+	granted := server.request(t, http.MethodGet, path+"?wait=20s", waiter, nil)
+	grant := decodeAPIResponse[client.QueueTicket](t, granted)
+	if granted.status != http.StatusOK || granted.cacheControl != "no-store" || grant.TicketId != ticket.TicketId || grant.Status != "granted" || grant.Claim != nil {
+		t.Fatalf("grant = %d %q %s", granted.status, granted.cacheControl, granted.body)
+	}
+	replayed := server.request(t, http.MethodPost, acquire, waiter, request)
+	if replayed.status != http.StatusAccepted || decodeAPIResponse[client.QueueTicket](t, replayed) != ticket {
+		t.Fatalf("pre-ack replay = %d %s", replayed.status, replayed.body)
+	}
+	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", owner, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	ack := server.request(t, http.MethodPost, path+"/ack", waiter, nil)
+	acquired := decodeAPIResponse[client.QueueTicket](t, ack)
+	if ack.status != http.StatusOK || acquired.Status != "acquired" || acquired.Claim == nil || !acquired.Claim.ActiveNow || acquired.Claim.OwnerEmail != "waiter@example.test" {
+		t.Fatalf("ack = %d %s", ack.status, ack.body)
+	}
+	assertAPIError(t, server.request(t, http.MethodGet, path, renamed, nil), http.StatusNotFound, client.ErrorDetailCodeNotFound)
+	assertAPIError(t, server.request(t, http.MethodPost, acquire, renamed, request), http.StatusConflict, client.ErrorDetailCodeConflict)
+	cancel := server.request(t, http.MethodDelete, path, waiter, nil)
+	after := decodeAPIResponse[client.QueueTicket](t, cancel)
+	if cancel.status != http.StatusOK || after.Status != "acquired" || after.Claim == nil || !after.Claim.ActiveNow || after.Claim.Id != acquired.Claim.Id {
+		t.Fatalf("cancel after ack = %d %s", cancel.status, cancel.body)
+	}
+
+	// Drive the public client against a real held resource, not a pre-granted ticket.
+	waitForQueueGrant(t, server, owner, waiter, acquired.Claim.Id.String())
+}
+
+func waitForQueueGrant(t *testing.T, server *apiIntegrationServer, owner, waiter, blockerID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	poll := make(chan struct{}, 1)
+	api, err := client.New(server.baseURL, client.WithBearerToken(owner), client.WithRequestEditorFn(func(_ context.Context, r *http.Request) error {
+		if r.Method == http.MethodGet {
+			select {
+			case poll <- struct{}{}:
+			default:
+			}
+		}
+
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var result *client.AcquireResponse
+	go func() {
+		defer close(done)
+		wait := "8h"
+		result, err = api.Acquire(ctx, client.AcquireRequest{
+			Group: "queue", Environments: []client.Environment{client.Sandbox}, RequestId: "long-wait", WaitTimeout: &wait,
+		})
+	}()
+	select {
+	case <-poll:
+	case <-done:
+		t.Fatalf("acquire returned before polling: %+v, %v", result, err)
+	case <-ctx.Done():
+		t.Fatal("client never started polling")
+	}
+	release := server.request(t, http.MethodPost, "/v1/claims/"+blockerID+"/release", waiter, map[string]string{"requestId": "handoff"})
+	if release.status != http.StatusOK {
+		t.Fatalf("release = %d %s", release.status, release.body)
+	}
+	<-done
+	if err != nil || !result.Acquired || result.Claim == nil || !result.Claim.ActiveNow || result.Claim.OwnerEmail != "owner@example.test" || result.Claim.Revision != 2 {
+		t.Fatalf("wait did not return the acknowledged grant: %+v, %v", result, err)
+	}
+}
+
+func TestQueueHTTPRejectsInvalidWaits(t *testing.T) {
+	fixture := support.NewFixture(t)
+	verifier, key, _ := newAPIIntegrationVerifier(t)
+	server := newAPIIntegrationServer(t, fixture, verifier)
+	token := apiIntegrationManualToken(t, key, "waiter@example.test", "waiter")
+	for _, wait := range []any{nil, "", "0", "-1s", "999ns", "1", 1} {
+		response := server.request(t, http.MethodPost, "/v1/claims/acquire", token, map[string]any{
+			"group": "queue", "environments": []string{"sandbox"}, "requestId": "invalid", "waitTimeout": wait,
+		})
+		assertAPIError(t, response, http.StatusBadRequest, client.ErrorDetailCodeInvalidRequest)
+	}
+	const path = "/v1/queue/17862913-8c75-4af4-8456-cf82ad8dd3ad"
+	for _, wait := range []string{"", "-1ns", "20.000000001s", "20", "0s&wait=1s"} {
+		response := server.request(t, http.MethodGet, path+"?wait="+wait, token, nil)
+		assertAPIError(t, response, http.StatusBadRequest, client.ErrorDetailCodeInvalidRequest)
+	}
+	assertAPIError(t, server.request(t, http.MethodPost, path+"/ack", token, map[string]string{"actor": "other"}), http.StatusBadRequest, client.ErrorDetailCodeInvalidRequest)
+	assertAPIError(t, server.request(t, http.MethodDelete, path+"?wait=0", token, nil), http.StatusBadRequest, client.ErrorDetailCodeInvalidRequest)
+	assertAPIError(t, server.request(t, http.MethodGet, "/v1/queue/not-a-uuid", token, nil), http.StatusBadRequest, client.ErrorDetailCodeInvalidRequest)
+	assertNoAPIWrites(t, fixture)
+}
+
 func TestCIScriptsAcquireAndReleaseRegisteredRoute(t *testing.T) {
 	fixture := support.NewFixture(t)
 	verifier, key, _ := newAPIIntegrationVerifier(t)
@@ -755,7 +884,7 @@ func TestCIScriptsAcquireAndReleaseRegisteredRoute(t *testing.T) {
 	token := apiIntegrationGitLabToken(t, key, "shell@example.test")
 	_, file, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(file), "../.."))
-	env := append(os.Environ(), "CLAIMY_URL="+server.baseURL, "CLAIMY_ID_TOKEN="+token, "CLAIMY_GROUP=shell-group", "CLAIMY_APP=shell-app", "CLAIMY_REQUEST_ID=shell-acquire-1", "CLAIMY_ENVIRONMENTS=[\"sandbox\"]")
+	env := append(os.Environ(), "CLAIMY_URL="+server.baseURL, "CLAIMY_ID_TOKEN="+token, "CLAIMY_GROUP=shell-group", "CLAIMY_APP=shell-app", "CLAIMY_REQUEST_ID=shell-acquire-1", "CLAIMY_ENVIRONMENTS=[\"sandbox\"]", "CLAIMY_WAIT_TIMEOUT=")
 	acquire := exec.Command("bash", filepath.Join(root, "scripts", "ci-acquire.sh"))
 	acquire.Env = env
 	out, err := acquire.Output()

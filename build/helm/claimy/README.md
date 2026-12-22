@@ -166,6 +166,17 @@ version and OCI repository are independent from the `beeemt/claimy` image
 repository. Helm rollback changes the workload and ConfigMap back to an older
 release; it does **not** reverse SQL migrations already applied to MySQL.
 
+When adding queue support, wait for every old server that uses this database
+to stop before allowing `--wait` or `waitTimeout`. Old writers can skip
+waiters or extend grants without acknowledgement. Before rolling back to
+an older server, stop new waits and let existing callers finish or cancel.
+Confirm `SELECT COUNT(*) FROM claim_queue WHERE status IN ('queued','granted')`
+returns zero with writes stopped. Back up the database and keep the migrated
+schema. A zero count does not prove that clients received their ACK responses.
+Recover missing claim IDs by replaying the original requests on a queue-capable
+server before rolling back. Goose Down discards tickets and unacknowledged
+replay records.
+
 The migration Job runs as a Helm `pre-install,pre-upgrade` hook using the same
 runtime settings, environment, and Secret as the server. A pre-install hook
 ConfigMap with weight `-10` makes the shared configuration available before

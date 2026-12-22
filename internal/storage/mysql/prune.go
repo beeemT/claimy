@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/beeemT/claimy/internal/claims"
@@ -32,7 +31,7 @@ func (r *Repository) Prune(ctx context.Context) (claims.PruneResult, error) {
 
 func (r *Repository) pruneGroup(ctx context.Context, groupID uint64, pruneOrphanResults bool) (claims.PruneResult, error) {
 	var local claims.PruneResult
-	err := r.withTransaction(ctx, false, func(tx *sql.Tx) error {
+	err := r.withWriteTransaction(ctx, func(tx *sql.Tx) error {
 		opTime, err := r.lockExistingGroupAndTime(ctx, tx, groupID)
 		if err != nil {
 			return err
@@ -106,7 +105,7 @@ func pruneExpiredVersions(ctx context.Context, tx *sql.Tx, groupID uint64, cutof
 }
 
 func deleteTerminalClaims(ctx context.Context, tx *sql.Tx, claimIDs []string) (claims.PruneResult, error) {
-	placeholders, args := claimIDParameters(claimIDs)
+	placeholders, args := inParameters(claimIDs)
 	environments, err := tx.ExecContext(ctx, `DELETE FROM claim_environments WHERE claim_id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return claims.PruneResult{}, err
@@ -161,15 +160,4 @@ func terminalClaims(ctx context.Context, tx *sql.Tx, groupID uint64, cutoff time
 	}
 
 	return claimIDs, nil
-}
-
-func claimIDParameters(claimIDs []string) (string, []any) {
-	placeholders := make([]string, len(claimIDs))
-	args := make([]any, len(claimIDs))
-	for i, id := range claimIDs {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-
-	return strings.Join(placeholders, ","), args
 }

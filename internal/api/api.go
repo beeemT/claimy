@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/beeemT/claimy/internal/auth"
 	"github.com/beeemT/claimy/internal/claims"
@@ -55,7 +57,7 @@ func wireGitLabIdentity(in *claims.GitLabIdentity) *client.GitLabIdentity {
 func wireUUID(id string) (openapi_types.UUID, error) {
 	parsed, err := uuid.Parse(id)
 	if err != nil {
-		return openapi_types.UUID{}, fmt.Errorf("invalid claim identifier: %w", err)
+		return openapi_types.UUID{}, fmt.Errorf("invalid identifier: %w", err)
 	}
 
 	return parsed, nil
@@ -190,6 +192,9 @@ func Register(ctx context.Context, config cfg.Config, _ log.Logger, router *http
 	router.POST("/v1/claims/query", h.query)
 	router.POST("/v1/claims/:id/release", h.release)
 	router.PATCH("/v1/claims/:id", h.expiry)
+	router.GET("/v1/queue/:id", h.ticket("get"))
+	router.POST("/v1/queue/:id/ack", h.ticket("ack"))
+	router.DELETE("/v1/queue/:id", h.ticket("cancel"))
 	if err := registerCatalog(router, client, identities); err != nil {
 		return err
 	}
@@ -262,8 +267,10 @@ func decode(c *gin.Context, dst any) error {
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err == nil {
-		if value, ok := fields["app"]; ok && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			c.Set("json.app.null", true)
+		for name, value := range fields {
+			if (strings.EqualFold(name, "app") || strings.EqualFold(name, "waitTimeout")) && bytes.Equal(value, []byte("null")) {
+				return claims.NewError(claims.Invalid, name+" must not be null")
+			}
 		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -280,6 +287,7 @@ func decode(c *gin.Context, dst any) error {
 }
 
 func (s *service) acquire(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	actor, ok := s.actor(c)
 	if !ok {
 		return
@@ -291,11 +299,6 @@ func (s *service) acquire(c *gin.Context) {
 		return
 	}
 	scope := claims.Scope{Group: in.Group}
-	if _, ok := c.Get("json.app.null"); ok {
-		writeError(c, claims.NewError(claims.Invalid, "app must not be null"))
-
-		return
-	}
 	if in.App != nil {
 		if strings.TrimSpace(*in.App) == "" {
 			writeError(c, claims.NewError(claims.Invalid, "app must not be empty"))
@@ -304,16 +307,28 @@ func (s *service) acquire(c *gin.Context) {
 		}
 		scope.App = *in.App
 	}
-	req := claims.AcquireRequest{Scope: scope, Environments: make([]claims.Environment, len(in.Environments)), RequestID: in.RequestId}
+	req := claims.AcquireRequest{Scope: scope, ExpiresAt: in.ExpiresAt, RequestID: in.RequestId}
+	if in.WaitTimeout != nil {
+		wait, err := time.ParseDuration(*in.WaitTimeout)
+		if err != nil || wait < time.Microsecond {
+			writeError(c, claims.NewError(claims.Invalid, "waitTimeout must be a duration of at least 1us"))
+
+			return
+		}
+		req.WaitTimeout = wait
+	}
+	req.Environments = make([]claims.Environment, len(in.Environments))
 	for i, e := range in.Environments {
 		req.Environments[i] = claims.Environment(e)
-	}
-	if in.ExpiresAt != nil {
-		req.ExpiresAt = in.ExpiresAt
 	}
 	out, err := s.ops.Acquire(c.Request.Context(), actor, req)
 	if err != nil {
 		writeError(c, err)
+
+		return
+	}
+	if out.Ticket != nil {
+		writeTicket(c, http.StatusAccepted, *out.Ticket)
 
 		return
 	}
@@ -326,6 +341,66 @@ func (s *service) acquire(c *gin.Context) {
 	writeJSON(c, http.StatusOK, wireOut)
 }
 
+func (s *service) ticket(action string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		actor, ok := s.actor(c)
+		if !ok {
+			return
+		}
+		req := claims.TicketRequest{TicketID: c.Param("id"), Action: action}
+		if c.Request.ContentLength != 0 {
+			var b [1]byte
+			if _, err := io.ReadFull(c.Request.Body, b[:]); err != io.EOF {
+				writeError(c, claims.NewError(claims.Invalid, "ticket requests must not have a body"))
+
+				return
+			}
+		}
+		if c.Request.URL.RawQuery != "" {
+			query, err := url.ParseQuery(c.Request.URL.RawQuery)
+			if err != nil || action != "get" || len(query) != 1 || len(query["wait"]) != 1 {
+				writeError(c, claims.NewError(claims.Invalid, "invalid ticket query"))
+
+				return
+			}
+			req.Wait, err = time.ParseDuration(query.Get("wait"))
+			if err != nil || req.Wait < 0 || req.Wait > 20*time.Second {
+				writeError(c, claims.NewError(claims.Invalid, "wait must be a duration between 0 and 20s"))
+
+				return
+			}
+		}
+		out, err := s.ops.Ticket(c.Request.Context(), actor, req)
+		if err != nil {
+			writeError(c, err)
+
+			return
+		}
+		writeTicket(c, http.StatusOK, out)
+	}
+}
+
+func writeTicket(c *gin.Context, status int, in claims.QueueTicket) {
+	id, err := wireUUID(in.TicketID)
+	if err != nil {
+		writeError(c, err)
+
+		return
+	}
+	out := client.QueueTicket{TicketId: id, Status: in.Status}
+	if in.Claim != nil {
+		claim, err := wireClaim(*in.Claim)
+		if err != nil {
+			writeError(c, err)
+
+			return
+		}
+		out.Claim = &claim
+	}
+	writeJSON(c, status, out)
+}
+
 func (s *service) query(c *gin.Context) {
 	actor, ok := s.actor(c)
 	if !ok {
@@ -334,11 +409,6 @@ func (s *service) query(c *gin.Context) {
 	var in client.QueryRequest
 	if err := decode(c, &in); err != nil {
 		writeError(c, err)
-
-		return
-	}
-	if _, ok := c.Get("json.app.null"); ok {
-		writeError(c, claims.NewError(claims.Invalid, "app must not be null"))
 
 		return
 	}

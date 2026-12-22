@@ -319,14 +319,34 @@ func TestLoginRefreshRotationAndLogout(t *testing.T) {
 	if fixture.identityReads != 1 {
 		t.Fatal("login was not accepted by the protected Claimy endpoint")
 	}
+	assertSessionRotation(t, fixture, store)
+	if err := Logout(fixture.server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(credentialKey(fixture.server.URL)); err != errCredentialNotFound {
+		t.Fatal("logout retained refresh credential")
+	}
+	server, err := DefaultURL()
+	if err != nil || server != "" {
+		t.Fatal("logout retained default server")
+	}
+}
+
+func assertSessionRotation(t *testing.T, fixture *oidcFixture, store *memoryStore) {
+	t.Helper()
+	session := NewSession(fixture.server.URL, time.Second)
 	for range 2 {
-		token, err := Token(t.Context(), fixture.server.URL, time.Second)
+		token, err := session.Token(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !fixture.acceptsIDToken(token) {
 			t.Fatal("returned credential is not an accepted signed ID token")
 		}
+		if reused, err := session.Token(t.Context()); err != nil || reused != token {
+			t.Fatalf("valid ID token was not reused: %v", err)
+		}
+		session.identity.expiry = time.Now().Add(-time.Second)
 		encoded, err := store.Get(credentialKey(fixture.server.URL))
 		if err != nil {
 			t.Fatal(err)
@@ -341,16 +361,6 @@ func TestLoginRefreshRotationAndLogout(t *testing.T) {
 	}
 	if fixture.refreshes != 2 {
 		t.Fatal("provider did not accept both rotated refresh credentials")
-	}
-	if err := Logout(fixture.server.URL); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Get(credentialKey(fixture.server.URL)); err != errCredentialNotFound {
-		t.Fatal("logout retained refresh credential")
-	}
-	server, err := DefaultURL()
-	if err != nil || server != "" {
-		t.Fatal("logout retained default server")
 	}
 }
 
@@ -412,7 +422,7 @@ func assertRefreshRejectsChangedProvider(t *testing.T, change string) {
 		fixture.clientID = "other-public-client"
 	}
 	fixture.mu.Unlock()
-	if _, err := Token(t.Context(), fixture.server.URL, time.Second); err == nil {
+	if _, err := NewSession(fixture.server.URL, time.Second).Token(t.Context()); err == nil {
 		t.Fatal("changed provider binding was accepted")
 	}
 	if fixture.refreshAttempts != 0 {
@@ -421,5 +431,34 @@ func assertRefreshRejectsChangedProvider(t *testing.T, change string) {
 	after, err := store.Get(credentialKey(fixture.server.URL))
 	if err != nil || after != before {
 		t.Fatal("failed refresh changed saved credential")
+	}
+}
+
+func TestSessionRejectsReplacementLoginBeforeRefresh(t *testing.T) {
+	store := isolateLogin(t)
+	fixture := newOIDCFixture(t)
+	server := fixture.server.URL
+	if _, err := Login(t.Context(), server, time.Second, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(server, time.Second)
+	if _, err := session.Token(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	session.identity.expiry = time.Now().Add(-time.Second)
+	replacement, err := loadCredential(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement.Subject = "another-subject"
+	data, err := json.Marshal(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(credentialKey(server), string(data)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Token(t.Context()); err == nil || fixture.refreshAttempts != 1 {
+		t.Fatalf("session used a replaced credential: err = %v, attempts = %d", err, fixture.refreshAttempts)
 	}
 }

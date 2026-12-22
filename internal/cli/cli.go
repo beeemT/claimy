@@ -31,6 +31,7 @@ type globalOptions struct {
 	tokenFileSet bool
 	timeout      time.Duration
 	jsonSet      bool
+	waiting      bool
 }
 
 // Run executes the root CLI arguments and returns the process exit status.
@@ -87,7 +88,7 @@ func parseGlobalFlags(args []string, stderr io.Writer) (globalOptions, []string,
 	flags.StringVar(&options.url, "url", os.Getenv(claimyURLKey), "API base URL (defaults to CLAIMY_URL or saved login)")
 	flags.StringVar(&options.tokenFile, "token-file", "", "read the bearer token from a file (overrides other token sources)")
 	flags.Lookup("url").DefValue = ""
-	flags.DurationVar(&options.timeout, "timeout", defaultTimeout, "maximum duration for the API request")
+	flags.DurationVar(&options.timeout, "timeout", defaultTimeout, "maximum duration for each API request")
 	flags.BoolVar(&options.jsonSet, "json", false, "use JSON output (default)")
 	flags.Usage = func() {
 		if _, err := fmt.Fprintln(output, "Usage: claimy [global flags] <acquire|query|release|expiry|catalog|auth|serve>"); err != nil {
@@ -128,37 +129,48 @@ func writeRootUsage(stderr io.Writer) error {
 	return err
 }
 
-func (options globalOptions) newAPI(ctx context.Context) (*client.API, string, error) {
+func (options globalOptions) newAPI() (*client.API, *string, error) {
 	server := strings.TrimSpace(options.url)
 	if server == "" && !options.urlSet {
 		var err error
 		server, err = login.DefaultURL()
 		if err != nil {
-			return nil, "", err
+			return nil, nil, err
 		}
 	}
 	if server == "" {
-		return nil, "", errors.New("--url or CLAIMY_URL is required")
+		return nil, nil, errors.New("--url or CLAIMY_URL is required")
 	}
 
-	token, err := loadToken(ctx, options.tokenFile, options.tokenFileSet, server, options.timeout)
+	token, err := loadToken(options.tokenFile, options.tokenFileSet)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	api, err := client.New(server, client.WithBearerToken(token), client.WithHTTPClient(&http.Client{
+	auth := client.WithBearerToken(token)
+	if token == "" {
+		session := login.NewSession(server, options.timeout)
+		auth = client.WithRequestEditorFn(func(ctx context.Context, req *http.Request) error {
+			current, err := session.Token(ctx)
+			if err != nil {
+				return err
+			}
+			token = current
+			req.Header.Set("Authorization", "Bearer "+token)
+
+			return nil
+		})
+	}
+	api, err := client.New(server, auth, client.WithHTTPClient(&http.Client{
 		Timeout: options.timeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}))
-	if err != nil {
-		return nil, token, err
-	}
 
-	return api, token, nil
+	return api, &token, err
 }
 
-func loadToken(ctx context.Context, tokenFile string, tokenFileSet bool, server string, timeout time.Duration) (string, error) {
+func loadToken(tokenFile string, tokenFileSet bool) (string, error) {
 	if tokenFileSet {
 		tokenBytes, err := os.ReadFile(tokenFile)
 		if err != nil {
@@ -172,27 +184,26 @@ func loadToken(ctx context.Context, tokenFile string, tokenFileSet bool, server 
 		return token, nil
 	}
 
-	if token := strings.TrimSpace(os.Getenv(claimyTokenKey)); token != "" {
-		return token, nil
-	}
-
-	return login.Token(ctx, server, timeout)
+	return strings.TrimSpace(os.Getenv(claimyTokenKey)), nil
 }
 
 func perform(ctx context.Context, options globalOptions, stderr io.Writer, operation func(context.Context, *client.API) (int, error)) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	requestContext, cancel := context.WithTimeout(ctx, options.timeout)
-	defer cancel()
-
-	api, token, err := options.newAPI(requestContext)
-	if err != nil {
-		return reportFailure(stderr, token, err)
+	if !options.waiting {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, options.timeout)
+		defer cancel()
 	}
-	status, err := operation(requestContext, api)
+
+	api, token, err := options.newAPI()
 	if err != nil {
-		return reportFailure(stderr, token, err)
+		return reportFailure(stderr, "", err)
+	}
+	status, err := operation(ctx, api)
+	if err != nil {
+		return reportFailure(stderr, *token, err)
 	}
 
 	return status

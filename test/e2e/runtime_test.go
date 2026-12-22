@@ -93,7 +93,7 @@ func TestImageRuntimeIntegration(t *testing.T) {
 func runAPICLISmoke(t *testing.T, baseURL, containerID string, fixture *support.Fixture, jwks *testJWKS, suffix string) {
 	t.Helper()
 	actors := newAPICLISmokeActors(t, jwks, suffix)
-	runPublicClientSmoke(t, baseURL, fixture, actors.ownerToken, suffix, actors.ownerEmail, actors.ownerSubject)
+	runPublicClientSmoke(t, baseURL, fixture, actors, suffix)
 	runners := prepareAPICLISmokeRunners(t, baseURL, containerID, actors)
 	runCLIClaimSmokes(t, fixture, suffix, actors, runners)
 	runAPICLIDatabaseFailureSmoke(t, baseURL, fixture, suffix, actors, runners)
@@ -281,6 +281,7 @@ func runCIShellStorageFailure(t *testing.T, root, baseURL, suffix, ownerToken st
 		"CLAIMY_ENVIRONMENTS": `["sandbox"]`,
 		"CLAIMY_APP":          "",
 		"CLAIMY_EXPIRES_AT":   "",
+		"CLAIMY_WAIT_TIMEOUT": "",
 	})
 	result := runCLICommand(t, scriptEnv, "bash", script)
 	requireCLIExit(t, result, 2, "CI acquire script storage failure")
@@ -509,15 +510,15 @@ type publicClientSmoke struct {
 	environments []client.Environment
 }
 
-func runPublicClientSmoke(t *testing.T, baseURL string, fixture *support.Fixture, token, suffix, ownerEmail, ownerSubject string) {
+func runPublicClientSmoke(t *testing.T, baseURL string, fixture *support.Fixture, actors apiCLISmokeActors, suffix string) {
 	t.Helper()
-	api, err := client.New(baseURL, client.WithBearerToken(token))
+	api, err := client.New(baseURL, client.WithBearerToken(actors.ownerToken))
 	if err != nil {
 		t.Fatalf("create public API client: %v", err)
 	}
 	smoke := publicClientSmoke{
 		t: t, api: api, fixture: fixture, group: "image-client-" + suffix, app: "api",
-		ownerEmail: ownerEmail, ownerSubject: ownerSubject,
+		ownerEmail: actors.ownerEmail, ownerSubject: actors.ownerSubject,
 		environments: []client.Environment{client.Sandbox, client.Prod},
 	}
 	claim := smoke.acquireClaim()
@@ -527,6 +528,51 @@ func runPublicClientSmoke(t *testing.T, baseURL string, fixture *support.Fixture
 	smoke.changeExpiryAndAssertQuery(claim)
 	smoke.releaseClaim(claim)
 	smoke.assertReleasedClaimAndReplay(claim)
+	smoke.assertPromotionOnExpiry(baseURL, actors)
+}
+
+func (s publicClientSmoke) assertPromotionOnExpiry(baseURL string, actors apiCLISmokeActors) {
+	t := s.t
+	t.Helper()
+	waiter, err := client.NewClientWithResponses(baseURL, client.WithBearerToken(actors.busyToken))
+	if err != nil {
+		t.Fatalf("create queue client: %v", err)
+	}
+	holder := s.acquireClaim()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	wait := "30s"
+	queued, err := waiter.AcquireClaimWithResponse(ctx, client.AcquireRequest{
+		Group: s.group, App: &s.app, Environments: s.environments, RequestId: uuid.NewString(), WaitTimeout: &wait,
+	})
+	if err != nil || queued.JSON202 == nil || queued.JSON202.Status != "queued" || queued.JSON202.Claim != nil {
+		t.Fatalf("expected a queued ticket while the holder was active: %v", err)
+	}
+	id := queued.JSON202.TicketId
+
+	// Shorten only after enqueue, then leave promotion to the runtime worker.
+	expiresAt := time.Now().UTC().Add(2 * time.Second).Truncate(time.Microsecond)
+	expiry, err := s.api.ChangeExpiry(ctx, holder.id, client.ExpiryRequest{
+		ExpiresAt: expiresAt, ExpectedRevision: 1, RequestId: uuid.NewString(),
+	})
+	if err != nil || !expiry.Changed || !expiry.Claim.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("shorten holder expiry: %v", err)
+	}
+	poll := "10s"
+	granted, err := waiter.GetTicketWithResponse(ctx, id, &client.GetTicketParams{Wait: &poll})
+	if err != nil || granted.JSON200 == nil || granted.JSON200.TicketId != id ||
+		granted.JSON200.Status != "granted" || granted.JSON200.Claim != nil {
+		t.Fatalf("expected a grant on natural expiry: %v", err)
+	}
+	ack, err := waiter.AckTicketWithResponse(ctx, id)
+	if err != nil || ack.JSON200 == nil || ack.JSON200.TicketId != id || ack.JSON200.Status != "acquired" {
+		t.Fatalf("acknowledge grant: %v", err)
+	}
+	claim := ack.JSON200.Claim
+	if claim == nil || !claim.ActiveNow || string(claim.OwnerEmail) != actors.busyEmail ||
+		claim.Scope.Group != s.group || claim.CreatedAt.Before(expiry.Claim.ExpiresAt) {
+		t.Fatal("expected an active claim for the waiter created after the holder expired")
+	}
 }
 
 func (s publicClientSmoke) acquireClaim() publicClientClaim {

@@ -27,6 +27,7 @@ const (
 type Repository struct {
 	client        sqlc.Client
 	operationTime func(context.Context, *sql.Tx) (time.Time, error)
+	waiters       ticketWaiters
 }
 
 type commitFailure struct {
@@ -215,7 +216,7 @@ func saveResult(ctx context.Context, tx *sql.Tx, actor claims.Actor, key resultK
 	return insertResult(ctx, tx, key, payloadHash, outcome, claimID, response, createdAt, retainUntil)
 }
 
-// Acquire records a claim or a busy result for the request.
+// Acquire records a claim, a queue ticket or a busy result for the request.
 func (r *Repository) Acquire(ctx context.Context, actor claims.Actor, request claims.AcquireRequest) (claims.AcquireResult, error) {
 	var empty claims.AcquireResult
 	plan, err := prepareAcquirePlan(actor, request)
@@ -268,15 +269,25 @@ func (r *Repository) acquireNewRequest(ctx context.Context, actor claims.Actor, 
 	var empty claims.AcquireResult
 	var result claims.AcquireResult
 	replayed := false
-	err := r.withTransaction(ctx, false, func(tx *sql.Tx) error {
-		return r.acquireInTransaction(ctx, tx, actor, request, plan, &result, &replayed)
-	})
-	if err != nil {
-		if isDuplicateKey(err) {
-			return r.replayAcquireAfterRace(ctx, plan.key, request.PayloadHash)
-		}
+	for more := true; more; {
+		err := r.withQueueTransaction(ctx, func(tx *sql.Tx, changed *ticketChanges) error {
+			result, replayed = empty, false
+			groupID, opTime, err := r.lockGroupAndTime(ctx, tx, request.Scope.Group, changed)
+			// Never let a newcomer jump the unprocessed end of a batch.
+			more = changed.more
+			if err != nil || more {
+				return err
+			}
 
-		return empty, operationError(err)
+			return acquireInTransaction(ctx, tx, actor, request, plan, groupID, opTime, &result, &replayed)
+		})
+		if err != nil {
+			if isDuplicateKey(err) {
+				return r.replayAcquireAfterRace(ctx, plan.key, request.PayloadHash)
+			}
+
+			return empty, operationError(err)
+		}
 	}
 	if replayed {
 		return r.refreshAcquireReplay(ctx, result)
@@ -285,11 +296,7 @@ func (r *Repository) acquireNewRequest(ctx context.Context, actor claims.Actor, 
 	return result, nil
 }
 
-func (r *Repository) acquireInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.AcquireRequest, plan acquirePlan, result *claims.AcquireResult, replayed *bool) error {
-	groupID, opTime, err := r.lockGroupAndTime(ctx, tx, request.Scope.Group)
-	if err != nil {
-		return err
-	}
+func acquireInTransaction(ctx context.Context, tx *sql.Tx, actor claims.Actor, request claims.AcquireRequest, plan acquirePlan, groupID uint64, opTime time.Time, result *claims.AcquireResult, replayed *bool) error {
 	existing, found, err := lookupResultTx(ctx, tx, plan.key)
 	if err != nil {
 		return err
@@ -311,6 +318,9 @@ func (r *Repository) acquireInTransaction(ctx context.Context, tx *sql.Tx, actor
 		return err
 	}
 	if len(conflicts) > 0 {
+		if request.WaitTimeout > 0 {
+			return enqueue(ctx, tx, actor, request, plan, groupID, appID, opTime, conflicts, result)
+		}
 		*result = claims.AcquireResult{Acquired: false, Conflicts: conflicts}
 
 		return saveResult(ctx, tx, actor, plan.key, request.PayloadHash, "busy", nil, *result, opTime, resultRetention(opTime))
@@ -360,23 +370,7 @@ func persistAcquisition(
 	if err != nil {
 		return err
 	}
-	var gitlabIssuer, gitlabProject, gitlabJob, gitlabUser any
-	if plan.gitlab != nil {
-		gitlabIssuer, gitlabProject, gitlabJob, gitlabUser = plan.gitlab.Issuer, plan.gitlab.ProjectID, plan.gitlab.JobID, plan.gitlab.UserID
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO claims
-		(id, group_id, app_id, owner_email, source, gitlab_issuer, gitlab_project_id, gitlab_job_id, gitlab_user_id, created_at, expires_at, released_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)`,
-		claimID, groupID, nullableUint64(appID), actor.Email, plan.source, gitlabIssuer, gitlabProject, gitlabJob, gitlabUser,
-		datetimeArg(opTime), datetimeArg(expiresAt),
-	)
-	if err != nil {
-		return err
-	}
-	if err = insertClaimEnvironments(ctx, tx, claimID, plan.environments); err != nil {
-		return err
-	}
-	if err = insertVersion(ctx, tx, claimID, 1, opTime, nil, expiresAt, false, actor, "acquired"); err != nil {
+	if err = insertClaim(ctx, tx, actor, plan, groupID, appID, claimID, expiresAt, opTime); err != nil {
 		return err
 	}
 	claim := claims.Claim{
@@ -394,6 +388,27 @@ func persistAcquisition(
 	*result = claims.AcquireResult{Acquired: true, Claim: &claim}
 
 	return saveResult(ctx, tx, actor, plan.key, request.PayloadHash, "acquired", claimID, *result, opTime, resultRetention(expiresAt))
+}
+
+func insertClaim(ctx context.Context, tx *sql.Tx, actor claims.Actor, plan acquirePlan, groupID uint64, appID *uint64, claimID string, expiresAt, opTime time.Time) error {
+	var gitlabIssuer, gitlabProject, gitlabJob, gitlabUser any
+	if plan.gitlab != nil {
+		gitlabIssuer, gitlabProject, gitlabJob, gitlabUser = plan.gitlab.Issuer, plan.gitlab.ProjectID, plan.gitlab.JobID, plan.gitlab.UserID
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO claims
+		(id, group_id, app_id, owner_email, source, gitlab_issuer, gitlab_project_id, gitlab_job_id, gitlab_user_id, created_at, expires_at, released_at, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)`,
+		claimID, groupID, nullableUint64(appID), actor.Email, plan.source, gitlabIssuer, gitlabProject, gitlabJob, gitlabUser,
+		datetimeArg(opTime), datetimeArg(expiresAt),
+	)
+	if err != nil {
+		return err
+	}
+	if err = insertClaimEnvironments(ctx, tx, claimID, plan.environments); err != nil {
+		return err
+	}
+
+	return insertVersion(ctx, tx, claimID, 1, opTime, nil, expiresAt, false, actor, "acquired")
 }
 
 func insertClaimEnvironments(ctx context.Context, tx *sql.Tx, claimID string, environments []claims.Environment) error {
@@ -503,8 +518,11 @@ func rollbackRead(tx sqlc.Tx) error {
 	return tx.Rollback()
 }
 
-func (r *Repository) withTransaction(ctx context.Context, readOnly bool, fn func(*sql.Tx) error) error {
-	options := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: readOnly}
+// The permanent group row serializes writers, including registration of new
+// apps. READ COMMITTED avoids next-key locks on unrelated groups' inserts.
+// Read-only queries still use a consistent snapshot in beginRead.
+func (r *Repository) withWriteTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	for attempt := 0; attempt < maxTransactionAttempts; attempt++ {
 		tx, raw, err := startTransaction(ctx, r.client, options)
 		if err != nil {
@@ -590,21 +608,28 @@ func storageError(err error) error {
 	return &claims.Error{Code: claims.StorageError, Message: "claim storage operation failed", Cause: err}
 }
 
-func (r *Repository) lockGroupAndTime(ctx context.Context, tx *sql.Tx, group string) (uint64, time.Time, error) {
+func (r *Repository) lockGroupAndTime(ctx context.Context, tx *sql.Tx, group string, changed *ticketChanges) (uint64, time.Time, error) {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO app_groups (canonical_name, created_at)
 		VALUES (?, UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`, group); err != nil {
 		return 0, time.Time{}, err
 	}
 	var groupID uint64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM app_groups WHERE canonical_name = ? FOR UPDATE`, group).Scan(&groupID); err != nil {
+	var wake sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT g.id, DATE_FORMAT(s.wake_at, '%Y-%m-%d %H:%i:%s.%f')
+		FROM app_groups g LEFT JOIN queue_schedule s ON s.group_id = g.id
+		WHERE g.canonical_name = ? FOR UPDATE OF g`, group).Scan(&groupID, &wake); err != nil {
 		return 0, time.Time{}, err
 	}
 	opTime, err := r.operationTime(ctx, tx)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
+	// Natural expiry must not let a newcomer beat an already eligible waiter.
+	if wake.Valid && wake.String <= datetimeArg(opTime) {
+		err = promoteEligible(ctx, tx, groupID, opTime, changed)
+	}
 
-	return groupID, opTime, nil
+	return groupID, opTime, err
 }
 
 func readDatabaseTime(ctx context.Context, tx *sql.Tx) (time.Time, error) {
@@ -642,10 +667,12 @@ func registerApp(ctx context.Context, tx *sql.Tx, groupID uint64, name string, c
 }
 
 func findConflicts(ctx context.Context, tx *sql.Tx, groupID uint64, appID *uint64, environments []claims.Environment, owner string, at time.Time) (result []claims.Conflict, err error) {
-	envPlaceholders, envArgs := environmentParameters(environments)
-	query := `SELECT c.id, g.canonical_name, COALESCE(a.canonical_name, ''), c.owner_email, c.source,
+	envPlaceholders, envArgs := inParameters(environments)
+	// Drive the locking join from this group's live claims. Starting with
+	// the environment table can lock other groups before filtering them.
+	query := `SELECT STRAIGHT_JOIN c.id, g.canonical_name, COALESCE(a.canonical_name, ''), c.owner_email, c.source,
 		DATE_FORMAT(c.expires_at, '%Y-%m-%d %H:%i:%s.%f'), ce.environment
-		FROM claims c
+		FROM claims c FORCE INDEX (idx_claims_group_active_expiry)
 		JOIN app_groups g ON g.id = c.group_id
 		LEFT JOIN apps a ON a.id = c.app_id AND a.group_id = c.group_id
 		JOIN claim_environments ce ON ce.claim_id = c.id
@@ -727,15 +754,13 @@ func lookupResultTx(ctx context.Context, tx *sql.Tx, key resultKey) (savedResult
 	return result, err == nil, err
 }
 
-func environmentParameters(environments []claims.Environment) (string, []any) {
-	placeholders := make([]string, len(environments))
-	args := make([]any, len(environments))
-	for i, environment := range environments {
-		placeholders[i] = "?"
-		args[i] = environment
+func inParameters[T ~string](values []T) (string, []any) {
+	args := make([]any, len(values))
+	for i, value := range values {
+		args[i] = value
 	}
 
-	return strings.Join(placeholders, ","), args
+	return strings.TrimSuffix(strings.Repeat("?,", len(values)), ","), args
 }
 
 func canonicalEnvironments(environments []claims.Environment) ([]claims.Environment, error) {

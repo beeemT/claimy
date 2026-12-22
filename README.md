@@ -9,8 +9,8 @@ See [the environment-claim plan](docs/environment-claim-plan.md) for the complet
 A claim has a group and, optionally, an app.
 A group claim also covers apps added later.
 Same-email claims may overlap independently.
-An overlapping claim owned by another email makes acquisition busy.
-Any authenticated team member may release or change a manual or CI claim.
+An overlapping claim owned by another email makes acquisition busy unless the caller opts to wait.
+Any authenticated team member may release a manual or CI claim or change its expiry after acquisition.
 The service records the actor.
 It keeps the owner and scope unchanged.
 
@@ -217,7 +217,7 @@ claimy [--url URL] [--token-file PATH] [--timeout DURATION] [--json] <command>
 ### Claim commands
 
 ```text
-claimy acquire --group GROUP --environments ENVIRONMENTS --request-id ID [--app APP] [--expires-at RFC3339] [--output json|id]
+claimy acquire --group GROUP --environments ENVIRONMENTS --request-id ID [--app APP] [--wait DURATION] [--expires-at RFC3339] [--output json|id]
 claimy query --group GROUP [--app APP] [--environments ENVIRONMENTS] [--at RFC3339]
 claimy release --id UUID --request-id ID
 claimy expiry --id UUID --expires-at RFC3339 --revision REVISION --request-id ID
@@ -229,10 +229,24 @@ claimy expiry --id UUID --expires-at RFC3339 --revision REVISION --request-id ID
 Omit `--app` to select the whole group.
 An explicitly empty app is invalid.
 
+By default, `acquire` returns immediately.
+Add `--wait 5m` or `--wait 8h` to queue only if another owner blocks the request.
+The server grants the oldest eligible request first, skipping blocked requests.
+A busy group request does not reserve a free app. A request for both environments still needs both at once.
+Under sustained traffic a broad request can time out while narrower requests keep making progress.
+Agents that share an email do not block each other.
+
+The wait starts on the server and ends at grant, not acknowledgement (ACK).
+The CLI polls, reconnects after transient failures and sends the ACK automatically.
+With `--wait`, `--timeout` applies per request. Ctrl+C attempts to cancel the ticket.
+After a disconnect, repeat the same command with the same identity, request ID and arguments.
+Start authorized work only on exit `0`, never from a query or a provisional grant.
+
 `acquire --output id` emits only the exact UUID of an acquired, active claim.
 It cannot be combined with `--json`.
 The normal JSON acquire response contains `acquired`.
 It contains either an acquired `claim` or busy `conflicts`.
+If a wait expires or someone cancels it, JSON output contains the ticket instead. ID output stays empty.
 A claim includes `id`, `scope`, `environments`, `ownerEmail`, `source`, `createdAt`, `expiresAt`, `revision`, and `activeNow`.
 It can also include release and inheritance details.
 Each conflict includes the blocking claim `id`, `scope`, `environments`, `ownerEmail`, `source`, and `expiresAt`.
@@ -245,14 +259,14 @@ Expiry also requires the current expected `--revision`.
 Exit statuses are part of the CLI contract:
 
 - `acquire`: `0` means acquired and active.
-  `1` means busy or an inactive successful replay.
+  `1` means busy, an inactive replay, or an expired or cancelled ticket.
   `2` means invalid input, authentication, transport, storage, or response-shape failure.
 - Other client commands: `0` means success.
   `2` means an error.
 - Errors go to standard error.
   Busy is not a storage, authentication, or transport failure.
 
-A replay with the same acquire request ID returns the original claim and expiry with current `activeNow`.
+A successful acquire replay returns the original claim and expiry with current `activeNow`.
 A busy replay remains busy.
 Use a new request ID for a deliberate new attempt.
 Do not clear or extend another owner's claim without explicit approval.
@@ -385,12 +399,14 @@ Set optional `CLAIMY_APP` and `CLAIMY_EXPIRES_AT` only when needed.
 The acquire request ID must remain stable when the same logical CI request is retried.
 A deliberate later attempt needs a new ID.
 
-The acquire script makes one request.
-It returns these exit codes:
+By default, the acquire script makes one request.
+Set `CLAIMY_WAIT_TIMEOUT=5m` to wait, retry transient failures and acknowledge a grant automatically (curl 7.71 or later).
+Allow enough time on the job and token for the wait, deployment and release.
+The script returns these exit codes:
 
 - `0`: acquired and active.
   Standard output contains the claim ID.
-- `1`: busy or an inactive successful replay.
+- `1`: busy, an inactive replay, or an expired or cancelled ticket.
   Do not deploy.
 - `2`: invalid input, authentication, transport, storage, or response-shape failure.
   Do not deploy.
@@ -408,11 +424,14 @@ The generated models and HTTP transport are committed in `pkg/client/client.gen.
 
 API calls require a bearer token.
 The public browser-login configuration endpoint is the exception.
-Every mutation requires a stable `requestId`.
+Claim mutations require a stable `requestId`. Ticket operations use the ticket ID instead.
 
 | Method | Path | Behavior |
 |---|---|---|
-| POST | `/v1/claims/acquire` | Atomically acquire the selected environments or return busy |
+| POST | `/v1/claims/acquire` | Acquire all selected environments, return busy, or queue with `waitTimeout` |
+| GET | `/v1/queue/{id}?wait=20s` | Read a ticket. While queued, wait up to the optional duration (0–20s, default 0). |
+| POST | `/v1/queue/{id}/ack` | Acknowledge a grant. A queued ticket returns 409. |
+| DELETE | `/v1/queue/{id}` | Cancel a wait or provisional grant. Never release an acknowledged claim. |
 | POST | `/v1/claims/query` | Read current, retained historical, or projected future state |
 | POST | `/v1/claims/{id}/release` | Release one claim or report it inactive |
 | PATCH | `/v1/claims/{id}` | Change expiry with `expectedRevision` |
@@ -430,11 +449,29 @@ Catalog lists accept `{filter:{canonicalName:"api"},page:{limit:20,offset:0}}`.
 The default and maximum page size is 100.
 Catalog reads never register or mutate resources.
 
-Busy acquisition returns HTTP 200 with `acquired:false`.
+Immediate acquisition and busy results return HTTP 200.
+To wait instead of receiving `acquired:false`, include `waitTimeout`, a Go duration string of at least `1us`.
+With `waitTimeout`, a conflict returns HTTP 202 and `{"ticketId":"…","status":"queued"}`.
+Ticket access requires both the original user or GitLab job and the same canonical email. Otherwise the server returns 404.
+If the email changes, start a new acquisition with a new request ID. The old ticket cannot be acknowledged with the new email.
+
+The poll duration limits notification waiting, not network or database time. A request timeout does not mean the ticket expired.
+After a lost ACK response, repeat the ACK or the original acquisition with the same request ID and arguments.
+Poll until the ticket leaves `queued`. On `granted`, send the ACK.
+The grant is an ordinary claim with a five-minute provisional expiry. You cannot extend it before ACK.
+ACK sets the default expiry to noon on the next Berlin calendar day, measured from ACK.
+An explicit `expiresAt` caps both the wait and provisional grant and stays unchanged after ACK.
+
+ACK and DELETE take no body and are safe to repeat.
+Ticket operations return HTTP 200 with `ticketId` and `status` on success.
+Only `acquired` includes `claim`. Proceed only when `claim.activeNow` is true.
+`expired` and `cancelled` end the attempt.
+Until ACK, replaying the original acquire returns the same 202. Read the ticket for its current state.
+
 Validation, authentication, forbidden membership, missing catalog items, old history, and revision or request mismatches return 400, 401, 403, 404, 410, and 409.
 Storage or identity-service failures return 5xx.
 They never return busy.
-An acquisition replay returns its original claim and expiry with current `activeNow`.
+A successful acquisition replay returns its original claim and expiry with current `activeNow`.
 A busy replay remains busy.
 Use a new request ID for a deliberate new attempt.
 
@@ -458,7 +495,10 @@ It handles SIGINT and SIGTERM shutdown.
 The public Go client is `github.com/beeemT/claimy/pkg/client`.
 It returns typed responses and structured `*client.APIError` values.
 Its default HTTP timeout is 30 seconds.
-It does not retry mutations.
+To wait, set `wait := "5m"` and pass `WaitTimeout: &wait` in `client.AcquireRequest`.
+`API.Acquire` handles polling, transient retries and ACK. Without a wait, it does not retry mutations.
+An expired or cancelled ticket returns a `*client.WaitError`.
+Use the context for an overall deadline. Cancellation attempts to cancel a known ticket.
 
 Set `requestID` to a caller-generated value.
 Generate it once for the logical mutation.
@@ -491,6 +531,7 @@ Events must include a human user name and team email.
 /claim expiry <claim-id> until <Berlin time>
 ```
 
+`take` never queues.
 `free` queries availability.
 It does not release a claim.
 Replies show `free` separately from `allowedForCaller`.
@@ -532,6 +573,7 @@ Do not commit local configuration or credentials.
 Use a dedicated MySQL database with InnoDB and enforced `CHECK` constraints.
 Claimy requires MySQL 8.0.16 or later; MariaDB is not supported.
 Later MySQL releases are accepted and do not need to match the integration test's 8.0.42 patch.
+If binary logging is enabled, use `ROW` (the MySQL 8 default) or `MIXED`. Statement-only logging is incompatible with `READ COMMITTED` writes.
 The SQLC connection must use `loc: UTC` and `time_zone: "'+00:00'".
 Runtime startup rejects MariaDB, MySQL versions older than 8.0.16, non-UTC sessions, or an incomplete InnoDB schema.
 
@@ -549,6 +591,23 @@ It selects the MySQL driver.
 Runtime migrations are disabled by default.
 The service prunes retained data daily.
 It closes its database after HTTP shutdown completes.
+
+### Upgrading servers that share a database
+
+Before the first queued request, upgrade **every** writer, including servers that handle Chat.
+Keep wait-enabled traffic off the service until the rollout finishes and old requests have drained.
+Older writers can bypass waiting agents or extend an unacknowledged claim.
+Routing only `/v1/queue` to new servers is not sufficient.
+
+Before rolling back to a version without queues:
+
+1. Stop submitting new wait requests. Leave the new servers running for polling, ACK, cancellation and release.
+2. Let callers finish or cancel. Wait until `SELECT COUNT(*) FROM claim_queue WHERE status IN ('queued','granted')` returns zero.
+   An ACK can commit before the caller receives the claim ID. Reconcile missing responses while the new servers are still available.
+3. Stop writes, recheck the count, and back up the database. Roll back the binaries **without** running Goose Down.
+
+Goose Down drops tickets and deletes unacknowledged replay records. Use it only when discarding that history is intentional.
+Reapplying the migration does not restore tickets. To resume an interrupted queue, keep the schema and restore queue-capable servers.
 
 Use environment variables to override configuration, for example:
 

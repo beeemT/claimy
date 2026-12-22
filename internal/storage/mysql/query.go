@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/beeemT/claimy/internal/claims"
@@ -174,7 +173,7 @@ func buildQueryClaim(row queryClaim, environments []claims.Environment, scope cl
 }
 
 func readMatchingClaims(ctx context.Context, tx *sql.Tx, scope claims.Scope, environments []claims.Environment, at, databaseNow time.Time) (result []queryClaim, err error) {
-	envPlaceholders, envArgs := environmentParameters(environments)
+	envPlaceholders, envArgs := inParameters(environments)
 	historical := at.Before(databaseNow)
 	selectedExpiry := "DATE_FORMAT(c.expires_at, '%Y-%m-%d %H:%i:%s.%f')"
 	selectedRevision := "c.revision"
@@ -250,13 +249,8 @@ func loadClaimEnvironments(ctx context.Context, tx *sql.Tx, claimIDs []string) (
 	if len(claimIDs) == 0 {
 		return result, nil
 	}
-	placeholders := make([]string, len(claimIDs))
-	args := make([]any, len(claimIDs))
-	for i, id := range claimIDs {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	query := `SELECT claim_id, environment FROM claim_environments WHERE claim_id IN (` + strings.Join(placeholders, ",") + `)
+	placeholders, args := inParameters(claimIDs)
+	query := `SELECT claim_id, environment FROM claim_environments WHERE claim_id IN (` + placeholders + `)
 		ORDER BY claim_id, FIELD(environment, 'sandbox', 'prod')`
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
